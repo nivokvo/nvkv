@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""nvkv-dev: быстрый цикл «правка, проверка, снимок, установка» для терминала nvkv (tty7).
+
+Копии исходников: ~/Library/Caches/nvkv-dev/clones/tty7-ИМЯ (APFS-клон, без target), базы в .../base/ИМЯ: вне Documents,
+откуда iCloud выгружает файлы. Старые ~/Documents/Projects/tty7-ИМЯ находятся по имени. Основная копия (main):
+NVKV_DEV_MAIN, или файл ~/Library/Caches/nvkv-dev/main, или ~/Documents/Projects/tty7. Сборка всех копий идёт в один
+общий каталог под замком onebuild. Перед чтением дерева проверяется, не выгружены ли файлы в iCloud (код 5).
+ИМЯ можно не писать: берётся из текущей папки (tty7-ИМЯ), «.» или путь тоже подходят, main = основная копия.
+Подробно: orchestration/NVKV-DEV.md. Переменные для тестов: NVKV_DEV_ROOT, NVKV_DEV_PROJECTS, NVKV_DEV_ONEBUILD,
+NVKV_DEV_SHIP, NVKV_DEV_NVKV, NVKV_DEV_MAIN, NVKV_DEV_IDLE.
+"""
+import argparse, contextlib, datetime, json, os, shutil, signal, struct, subprocess, sys, tempfile, threading, time, zlib
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = Path(os.environ.get("NVKV_DEV_ROOT") or HOME / "Documents/Projects/orchestration")
+PROJ = Path(os.environ.get("NVKV_DEV_PROJECTS") or HOME / "Documents/Projects")
+CACHE = HOME / "Library/Caches/nvkv-dev"
+CLONES, BASES = CACHE / "clones", CACHE / "base"
+
+
+def main_dir():
+    v = os.environ.get("NVKV_DEV_MAIN")
+    if not v and (CACHE / "main").is_file():
+        v = (CACHE / "main").read_text().strip()
+    return Path(v).expanduser() if v else PROJ / "tty7"
+
+
+MAIN = main_dir()
+ONEBUILD = os.environ.get("NVKV_DEV_ONEBUILD") or str(ROOT / "onebuild")
+SHIP = os.environ.get("NVKV_DEV_SHIP") or str(HOME / "bin/nvkv-ship")
+NVKV = os.environ.get("NVKV_DEV_NVKV") or str(HOME / "bin/nvkv")
+TARGET = (  # общий CARGO_TARGET_DIR вне Documents: iCloud выгружает оттуда файлы сборки и cargo виснет
+    ROOT / "cargo-target.noindex" if os.environ.get("NVKV_DEV_ROOT") else Path.home() / "Library/Caches/nvkv-dev/cargo-target"
+)
+BUILDS = ROOT / "builds"                # бинарники каждой копии: общий target перезаписывал бы друг друга
+BAK = ROOT / "backups/dev"              # базы копий, патчи, снимки ship; не Корзина
+REAL_CFG = HOME / ".config/tty7"
+REAL_CLAUDE = HOME / ".claude"
+SKIP = {".git", "target", "target.noindex", "dist", ".DS_Store", "__pycache__", ".claude"}
+# Быстрый профиль: release без LTO, 16 единиц кодогенерации, инкрементальный. Тот же текст в patches/20-fast-profile.patch.
+FAST = ["--config", 'profile.fast.inherits="release"', "--config", 'profile.fast.lto="off"',
+        "--config", "profile.fast.codegen-units=16", "--config", "profile.fast.incremental=true"]
+PROFDIR = {"release": "release", "fast": "fast"}
+
+
+def die(msg, code=1):
+    print("nvkv-dev: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def skip(name):
+    return name in SKIP or name.startswith(".tty7-dev")
+
+
+def stamp():
+    return datetime.datetime.now().strftime("%m%d-%H%M%S")
+
+
+# ---------- копии
+
+DATALESS = 0x40000000  # SF_DATALESS: содержимое файла только в iCloud, чтение ждёт загрузки (минуты или вечно)
+
+
+def dataless_files(root, skip_target=True, lstat=os.lstat):
+    """Файлы дерева с флагом dataless. target* пропускаются: их читает только cargo, и они не источник."""
+    out = []
+    for dp, dn, fn in os.walk(root):
+        if skip_target:
+            dn[:] = [d for d in dn if not d.startswith("target")]
+        for f in fn:
+            p = os.path.join(dp, f)
+            try:
+                if lstat(p).st_flags & DATALESS:
+                    out.append(p)
+            except OSError:
+                pass
+    return out
+
+
+def ensure_local(*roots, limit=60, poll=2, lstat=os.lstat):
+    """Выгруженные файлы просим скачать (brctl download пачками, всего не дольше limit с); не скачались: код 5."""
+    bad = [p for r in roots if Path(r).is_dir() for p in dataless_files(r, lstat=lstat)]
+    if not bad:
+        return
+    end = time.monotonic() + limit
+    for i in range(0, len(bad), 50):
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            subprocess.run(["brctl", "download", *bad[i:i + 50]], capture_output=True, timeout=left)
+        except (OSError, subprocess.TimeoutExpired):
+            break
+    while time.monotonic() < end and any(_dl(p, lstat) for p in bad):
+        time.sleep(poll)
+    bad = [p for p in bad if _dl(p, lstat)]
+    if bad:
+        head = ", ".join(bad[:5]) + (f" и ещё {len(bad) - 5}" if len(bad) > 5 else "")
+        die(f"{len(bad)} файлов выгружены в iCloud, чтение зависнет: {head}. Скачать: brctl download ФАЙЛ (потом повтори)", 5)
+
+
+def _dl(p, lstat):
+    try:
+        return bool(lstat(p).st_flags & DATALESS)
+    except OSError:
+        return False
+
+
+def to_trash(p, trash):
+    """В Корзину только то, где нет выгруженных файлов: иначе mv зависнет. Возвращает, перенесено ли."""
+    bad = dataless_files(p, skip_target=False)
+    if bad:
+        print(f"{p}: {len(bad)} файлов выгружены в iCloud, перенос в Корзину зависнет; не трогаю (например {bad[0]})")
+        return False
+    shutil.move(str(p), str(trash / f"{Path(p).name}-{stamp()}"))
+    return True
+
+
+def copy_dir(name):
+    if name in ("main", "tty7"):
+        return MAIN
+    if name.startswith((".", "/", "~")):
+        return Path(name).expanduser().resolve()
+    new, old = CLONES / ("tty7-" + name), PROJ / ("tty7-" + name)
+    return old if not new.exists() and old.exists() else new  # сначала новое место, потом старое
+
+
+def name_from_cwd():
+    cwd = Path.cwd().resolve()
+    if cwd == MAIN.resolve() or MAIN.resolve() in cwd.parents:
+        return "main"
+    for p in (cwd, *cwd.parents):
+        if p.parent in (CLONES.resolve(), PROJ.resolve()) and p.name.startswith("tty7"):
+            return p.name[5:] or "main"
+    if os.environ.get("NVKV_COPY"):
+        return os.environ["NVKV_COPY"]
+    die("не понял, какая копия: назови ИМЯ или зайди в папку tty7-ИМЯ")
+
+
+def pick(pos, extra):
+    """[ИМЯ] + extra обязательных слов после него -> (имя, слова)."""
+    if len(pos) == extra:
+        return name_from_cwd(), pos
+    if len(pos) == extra + 1:
+        return pos[0], pos[1:]
+    die("лишние или недостающие аргументы")
+
+
+def need_copy(name, local=True):
+    d = copy_dir(name)
+    if not (d / "Cargo.toml").is_file():
+        die(f"нет копии {d} (создай: nvkv-dev clone {name})")
+    if local:
+        ensure_local(d)
+    return d
+
+
+def clone_into(src, dst, git):
+    dst.mkdir(parents=True)
+    for e in sorted(os.listdir(src)):
+        if skip(e) and not (git and e == ".git"):
+            continue
+        subprocess.run(["cp", "-cRp", str(Path(src) / e), str(dst)], check=True)
+
+
+def cmd_adopt(a):
+    """Копия сделана не через clone: назначить ей базу (папка или .tgz) для diff, merge и drop."""
+    base = BASES / a.name
+    if base.exists() or (BAK / a.name / "base").exists():
+        die(f"база {base} уже есть")
+    src = Path(a.base).expanduser().resolve()
+    if not src.exists():
+        die(f"нет {src}")
+    with tempfile.TemporaryDirectory(prefix="nvk-ad.") as t:
+        if src.is_file():
+            subprocess.run(["tar", "xzf", str(src), "-C", t], check=True)
+            src = Path(t)
+            if len(os.listdir(t)) == 1 and (src / os.listdir(t)[0]).is_dir() and not (src / "src").exists():
+                src = src / os.listdir(t)[0]
+        clone_into(src, base, git=False)
+    print(f"база для {a.name}: {base} ({sum(len(f) for _, _, f in os.walk(base))} файлов)")
+
+
+def cmd_clone(a):
+    dst, base = CLONES / ("tty7-" + a.name), BASES / a.name
+    taken = [p for p in (dst, PROJ / ("tty7-" + a.name), base, BAK / a.name / "base") if p.exists()]
+    if a.name in ("main", "tty7") or "/" in a.name or taken:
+        die(f"{taken[0] if taken else a.name} уже есть: выбери другое имя или сделай drop")
+    src = copy_dir(a.src) if a.src else MAIN
+    ensure_local(src)
+    t0 = time.time()
+    clone_into(src, dst, git=True)
+    clone_into(src, base, git=False)  # база для трёхстороннего сведения, вне Корзины и вне копии
+    print(f"копия: {dst}\nбаза:  {base}\nза {time.time() - t0:.1f} с; target не копируется, сборка идёт в {TARGET}")
+
+
+# ---------- сборка под замком
+
+def cargo_env():
+    return dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+
+
+def collect(profdir, name):
+    out = BUILDS / name
+    out.mkdir(parents=True, exist_ok=True)
+    for b in ("tty7-app", "tty7"):
+        src = TARGET / profdir / b
+        if not src.is_file():
+            die(f"сборка не дала {src}")
+        subprocess.run(["cp", "-cf", str(src), str(out / (b + ".tmp"))], check=True)
+        os.replace(out / (b + ".tmp"), out / b)
+    print(f"бинарники: {out}")
+
+
+def proc_cpu(root):
+    """Суммарное процессорное время (с) процесса и всех его потомков, или None, если его уже нет."""
+    rows, pp = {}, {}
+    for l in sh("ps", "-axo", "pid=,ppid=,time=").stdout.split("\n"):
+        f = l.split()
+        if len(f) == 3:
+            rows[int(f[0])] = cpu_secs(f[2])
+            pp.setdefault(int(f[1]), []).append(int(f[0]))
+    if root not in rows:
+        return None, []
+    tree, todo = [root], [root]
+    while todo:
+        for k in pp.get(todo.pop(), []):
+            tree.append(k)
+            todo.append(k)
+    return sum(rows[p] for p in tree), tree
+
+
+def cpu_secs(s):
+    """ps time=: [дни-]чч:мм:сс или мм:сс.сс."""
+    days, _, s = s.rpartition("-")
+    h = [float(x) for x in s.split(":")]
+    t = sum(x * 60 ** i for i, x in enumerate(reversed(h)))
+    return t + (float(days) * 86400 if days else 0)
+
+
+class Idle:
+    """Дерево процессов стоит, если его процессорное время не растёт limit секунд. Сообщает один раз за простой."""
+
+    def __init__(s, limit=90):
+        s.limit, s.cpu, s.since, s.warned = limit, None, 0, False
+
+    def step(s, now, cpu):
+        if s.cpu is None or cpu - s.cpu > 0.05:
+            s.cpu, s.since, s.warned = cpu, now, False
+        elif not s.warned and now - s.since >= s.limit:
+            s.warned = True
+            return True
+        return False
+
+
+def open_files(pids, n=6):
+    out = sh("lsof", "-Fn", "-p", ",".join(map(str, pids)), "-a", "-d", "^cwd,^txt,^mem,^rtd").stdout
+    fs = [l[1:] for l in out.split("\n") if l.startswith("n/") and not l.startswith(("n/dev/", "n/private/var/folders"))]
+    return fs[-n:]
+
+
+def watch_hang(pid, stop):
+    limit = float(os.environ.get("NVKV_DEV_IDLE") or 90)
+    idle = Idle(limit)
+    while not stop.wait(min(5, limit / 3)):
+        cpu, tree = proc_cpu(pid)
+        if cpu is None:
+            return
+        if idle.step(time.monotonic(), cpu):
+            print(f"[nvkv-dev] похоже, завис на чтении (iCloud?): cargo и rustc стоят на 0 % CPU больше {limit:.0f} с; не убиваю. "
+                  f"Открыто: {', '.join(open_files(tree)) or 'не узнать (lsof)'}", flush=True)
+
+
+def cmd__locked(a):
+    """Внутренний режим: работает уже под замком onebuild. Время только самой команды, без ожидания очереди."""
+    t0 = time.time()
+    p = subprocess.Popen(a.cmd, cwd=a.cwd)
+    stop = threading.Event()
+    threading.Thread(target=watch_hang, args=(p.pid, stop), daemon=True).start()
+    rc = p.wait()
+    stop.set()
+    dt = time.time() - t0
+    if rc == 0 and a.collect:
+        collect(a.collect, a.name)
+    print(f"[nvkv-dev] {a.label}: {dt:.1f} с, код {rc}", flush=True)
+    BAK.mkdir(parents=True, exist_ok=True)
+    with open(BAK / "timings.tsv", "a") as f:
+        f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}\t{a.name}\t{a.label}\t{dt:.1f}\t{rc}\n")
+    sys.exit(rc)
+
+
+def locked(name, label, cmd, collect_dir=None, env=None):
+    d = need_copy(name)
+    TARGET.mkdir(parents=True, exist_ok=True)
+    inner = [sys.executable, os.path.abspath(__file__), "_locked", "--cwd", str(d), "--label", label, "--name", name]
+    if collect_dir:
+        inner += ["--collect", collect_dir]
+    t0 = time.time()
+    rc = subprocess.run([ONEBUILD, *inner, "--", *cmd], cwd=d, env=env or cargo_env()).returncode
+    print(f"[nvkv-dev] всего вместе с очередью: {time.time() - t0:.1f} с")
+    return rc
+
+
+def cmd_check(a):
+    name, _ = pick(a.pos, 0)
+    return locked(name, "check", ["cargo", "check", "--offline", "--bin", "tty7-app", *a.extra])
+
+
+def cmd_test(a):
+    name, (flt,) = pick(a.pos, 1)
+    prof = ["--profile", "fast", *FAST] if a.fast else ["--release"]
+    return locked(name, "test-" + ("fast" if a.fast else "release"),
+                  ["cargo", "test", *prof, "--offline", "--bin", "tty7-app", flt, *a.extra])
+
+
+def cmd_build(a):
+    name, _ = pick(a.pos, 0)
+    prof = "release" if a.release else "fast"
+    cmd = ["cargo", "build", "--profile", prof, "--offline", "-p", "tty7", "-p", "tty7-cli", *(FAST if prof == "fast" else []), *a.extra]
+    return locked(name, "build-" + prof, cmd, collect_dir=PROFDIR[prof])
+
+
+# ---------- cua-driver
+
+def sh(*a, **kw):
+    return subprocess.run(a, capture_output=True, text=True, **kw)
+
+
+def cua_running():
+    r = sh("cua-driver", "status")
+    return r.returncode == 0 and "running" in r.stdout and "not running" not in r.stdout
+
+
+@contextlib.contextmanager
+def cua_daemon():
+    """Поднимает cua-driver, если не работает, и гасит за собой, если больше никто им не пользуется."""
+    reg = Path(tempfile.gettempdir()) / "nvkv-dev-cua"
+    reg.mkdir(exist_ok=True)
+    me = reg / str(os.getpid())
+    me.touch()
+    mark = reg / "started"
+    if not cua_running():
+        subprocess.Popen(["cua-driver", "serve", "--no-overlay"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        mark.touch()
+        for _ in range(40):
+            if cua_running():
+                break
+            time.sleep(0.5)
+        else:
+            die("cua-driver не поднялся")
+    try:
+        yield
+    finally:
+        me.unlink(missing_ok=True)
+        others = [p for p in reg.iterdir() if p.name.isdigit() and alive(int(p.name))]
+        if mark.exists() and not others:
+            sh("cua-driver", "stop")
+            mark.unlink(missing_ok=True)
+
+
+def cua(tool, **args):
+    r = sh("cua-driver", "call", tool, json.dumps(args))
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+# ---------- изолированный запуск (как nvkv-shot: свой HOME, конфиг и сервер)
+
+def kids(pid):
+    pp = {}
+    for l in sh("ps", "-axo", "pid=,ppid=").stdout.split("\n"):
+        p = l.split()
+        if len(p) == 2:
+            pp.setdefault(int(p[1]), []).append(int(p[0]))
+    res, todo = [], [pid]
+    while todo:
+        for k in pp.get(todo.pop(), []):
+            res.append(k)
+            todo.append(k)
+    return res
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return sh("ps", "-o", "stat=", "-p", str(pid)).stdout.strip() not in ("", "Z")
+    except OSError:
+        return False
+
+
+def find_window(pid):
+    r = cua("list_windows", pid=pid)
+    try:
+        ws = [w for w in r["windows"] if w["pid"] == pid and w["bounds"]["width"] > 300 and w["bounds"]["height"] > 200]
+    except Exception:
+        return None
+    return ws[0]["window_id"] if ws else None
+
+
+class Live:
+    pass
+
+
+def fake_usage(now=None, sid="00000000-0000-4000-8000-000000000001"):
+    """usage.json с правдоподобными числами: два окна лимитов и одна сессия с контекстом."""
+    now = int(now or time.time())
+    return {"five_hour": {"pct": 34, "reset": now + 2 * 3600 + 600}, "seven_day": {"pct": 46, "reset": now + 3 * 86400},
+            "at": now, "context": {sid: 23}, "tokens": {sid: [230000, 1000000, 400000]}}
+
+
+def parse_envs(items):
+    out = {}
+    for s in items or []:
+        k, eq, v = s.partition("=")
+        if not k or not eq:
+            die(f"--env ждёт КЛЮЧ=ЗНАЧЕНИЕ, получено {s!r}")
+        out[k] = v
+    return out
+
+
+@contextlib.contextmanager
+def isolated(bindir, dark=False, wait=40, sidebar=False, usage=False, envs=None):
+    src, cli_src = Path(bindir) / "tty7-app", Path(bindir) / "tty7"
+    if not os.access(src, os.X_OK):
+        die(f"нет бинарника {src}: сначала nvkv-dev build ИМЯ")
+    T = tempfile.mkdtemp(prefix="nvs.", dir="/tmp")  # путь сокета до 100 байт: короткий /tmp, не $TMPDIR
+    cfg, home, tmp = (os.path.join(T, d) for d in ("cfg", "home", "tmp"))
+    for d in (cfg, home, tmp):
+        os.makedirs(d)
+    gui = None
+    try:
+        exe = os.path.join(T, "tty7-app")  # из ~/Documents демон не может open() (TCC), поэтому копия в /tmp
+        if sh("cp", "-c", str(src), exe).returncode:
+            shutil.copy(src, exe)
+        for f in ("config.json", "chats.json", "appearance.json", "views.json", "window.json", "stats.json"):
+            if (REAL_CFG / f).is_file():
+                shutil.copy(REAL_CFG / f, f"{cfg}/{f}")
+        if (REAL_CFG / "subchats").is_dir():
+            shutil.copytree(REAL_CFG / "subchats", f"{cfg}/subchats", ignore=shutil.ignore_patterns("*.lock", "*.key", "hooks"))
+        os.makedirs(f"{home}/.claude/sessions")
+        for f in (REAL_CLAUDE / "sessions").glob("*.json"):
+            shutil.copy(f, f"{home}/.claude/sessions/")
+        open(f"{home}/.zshrc", "w").close()  # без файла zsh в пустом HOME вешает панель мастером настройки
+        os.makedirs(f"{home}/Library")
+        if (HOME / "Library/Fonts").is_dir():
+            os.symlink(HOME / "Library/Fonts", f"{home}/Library/Fonts")
+        c = json.load(open(f"{cfg}/config.json")) if os.path.isfile(f"{cfg}/config.json") else {}
+        c.update(restore_agent_sessions=False, show_tray_icon=False, install_cli_on_path=False, sidebar_collapsed=False)
+        if sidebar:  # сайдбар показывается только при tab_bar_position=left, свёрнутость отдельно
+            c.update(tab_bar_position="left", sidebar_collapsed=False)
+        if usage:
+            json.dump(fake_usage(), open(f"{cfg}/usage.json", "w"))
+        if dark:
+            c.update(theme="dark", theme_follow_system=False, theme_preset=c.get("theme_preset_dark", "catppuccin_mocha"))
+            json.dump({"dark": True}, open(f"{cfg}/appearance.json", "w"))
+        json.dump(c, open(f"{cfg}/config.json", "w"), ensure_ascii=False, indent=1)
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "TMPDIR": tmp + "/", "USER": os.environ.get("USER", ""),
+               "LANG": os.environ.get("LANG", "en_US.UTF-8"), "SHELL": "/bin/zsh", "TTY7_CONFIG_DIR": cfg,
+               "TTY7_DATA_DIR": cfg, "TTY7_CONTROL_SOCK": f"{cfg}/control.sock", "NVKV_QUIET": "1", **parse_envs(envs)}
+        gui = subprocess.Popen([exe, "--config-dir", cfg], env=env, cwd="/", stdin=subprocess.DEVNULL,
+                               stdout=open(f"{T}/gui.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        wid, t0 = None, time.time()
+        while time.time() - t0 < wait and gui.poll() is None:
+            wid = find_window(gui.pid)
+            if wid:
+                break
+            time.sleep(0.5)
+        if not wid:
+            die("окно не появилось за %d с; лог: %s" % (wait, open(f"{T}/gui.log").read()[-500:]))
+        if os.access(cli_src, os.X_OK):  # без вкладки приложение показывает пустую заставку без сайдбара
+            cli = os.path.join(T, "tty7")
+            shutil.copy(cli_src, cli)
+            try:
+                subprocess.run([cli, home], env={**env, "TTY7_APP": exe}, cwd="/", capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                print("tty7 open: таймаут", file=sys.stderr)
+        live = Live()
+        live.pid, live.wid, live.dir, live.home, live.gui = gui.pid, wid, T, home, gui
+        yield live
+    finally:
+        pids = []
+        if gui:
+            pids += [gui.pid] + kids(gui.pid)
+        try:
+            dp = int(open(f"{cfg}/daemon.pid").read().split()[0])
+            if T in sh("ps", "-o", "command=", "-p", str(dp)).stdout:
+                pids += [dp] + kids(dp)
+        except Exception:
+            pass
+        for l in sh("ps", "-axo", "pid=,command=").stdout.split("\n"):
+            p = l.strip().split(None, 1)
+            if len(p) == 2 and T in p[1] and int(p[0]) != os.getpid():
+                pids.append(int(p[0]))
+        pids = sorted(set(pids))
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for p in pids:
+                if alive(p):
+                    with contextlib.suppress(OSError):
+                        os.kill(p, sig)
+            for _ in range(20):
+                if not any(alive(p) for p in pids):
+                    break
+                time.sleep(0.25)
+        shutil.rmtree(T, ignore_errors=True)
+
+
+def bindir(a, name):
+    return a.bin or str(BUILDS / name)
+
+
+def iso(a, name):
+    return isolated(bindir(a, name), a.dark, sidebar=a.sidebar, usage=a.usage, envs=a.env)
+
+
+def grab(live, out, dim=0):
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    cua("get_window_state", pid=live.pid, window_id=live.wid, include_accessibility_tree=False,
+        screenshot_out_file=os.path.abspath(out), max_image_dimension=dim)
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+def cmd_run(a):
+    name = a.pos[0] if a.pos else (None if a.bin else name_from_cwd())
+    with cua_daemon(), iso(a, name) as live:
+        print(f"окно открыто (pid {live.pid}), изолированный HOME {live.home}.\nзакрой окно или Ctrl-C, чтобы убрать" + (f"; само закроется через {a.seconds} с" if a.seconds else ""))
+        t0 = time.time()
+        try:
+            while live.gui.poll() is None and not (a.seconds and time.time() - t0 > a.seconds):
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+
+
+def cmd_shot(a):
+    name, (out,) = pick(a.pos, 1) if not a.bin else (None, a.pos[-1:])
+    with cua_daemon(), iso(a, name) as live:
+        time.sleep(a.wait)  # дорисовка сайдбара
+        if not grab(live, out):
+            die("снять окно не удалось")
+        print(os.path.abspath(out))
+
+
+# ---------- серия кадров
+
+def parse_key(s):
+    parts = s.lower().replace("+", "-").split("-")
+    mods = [{"alt": "option", "opt": "option", "command": "cmd", "control": "ctrl"}.get(p, p) for p in parts[:-1]]
+    return mods, parts[-1]
+
+
+def read_png(path):
+    d = open(path, "rb").read()
+    pos, idat = 8, b""
+    while pos < len(d):
+        ln, typ = struct.unpack(">I4s", d[pos:pos + 8])
+        body = d[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if typ == b"IHDR":
+            w, h, bd, ct, _, _, il = struct.unpack(">IIBBBBB", body)
+        elif typ == b"IDAT":
+            idat += body
+    if bd != 8 or ct not in (2, 6) or il:
+        raise ValueError("png: нужен 8 бит RGB/RGBA без чересстрочности")
+    bpp = 3 if ct == 2 else 4
+    raw, stride = zlib.decompress(idat), w * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif f == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride):
+                line[i] = (line[i] + (((line[i - bpp] if i >= bpp else 0) + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a_, b_, c_ = (line[i - bpp] if i >= bpp else 0), prev[i], (prev[i - bpp] if i >= bpp else 0)
+                p = a_ + b_ - c_
+                pa, pb, pc = abs(p - a_), abs(p - b_), abs(p - c_)
+                line[i] = (line[i] + (a_ if pa <= pb and pa <= pc else b_ if pb <= pc else c_)) & 255
+        rows.append(line)
+        prev = line
+    if bpp == 4:
+        rows = [bytearray(b for i, b in enumerate(r) if i % 4 != 3) for r in rows]
+    return w, h, rows
+
+
+def write_png(path, w, h, rows):
+    def chunk(t, b):
+        return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xffffffff)
+    raw = b"".join(b"\0" + bytes(r) for r in rows)
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def ribbon(files, out, cols, thumb):
+    """Склейка кадров в одну картинку: слева направо, сверху вниз; зазор серый."""
+    tmp = tempfile.mkdtemp(prefix="nvk-rb.")
+    try:
+        imgs = []
+        for i, f in enumerate(files):
+            t = f"{tmp}/{i}.png"
+            if sh("sips", "-Z", str(thumb), "-s", "format", "png", f, "--out", t).returncode:
+                shutil.copy(f, t)
+            imgs.append(read_png(t))
+        cw, ch, gap = min(i[0] for i in imgs), min(i[1] for i in imgs), 6
+        cols = max(1, min(cols, len(imgs)))
+        nrows = -(-len(imgs) // cols)
+        W, H = cols * cw + (cols + 1) * gap, nrows * ch + (nrows + 1) * gap
+        canvas = [bytearray(b"\x70" * (W * 3)) for _ in range(H)]
+        for k, (w, h, rows) in enumerate(imgs):
+            x0, y0 = gap + (k % cols) * (cw + gap), gap + (k // cols) * (ch + gap)
+            for y in range(ch):
+                canvas[y0 + y][x0 * 3:(x0 + cw) * 3] = rows[y][:cw * 3]
+        write_png(out, W, H, canvas)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_frames(a):
+    name = a.pos[0] if len(a.pos) > 1 else (None if a.bin else name_from_cwd())
+    folder = Path(a.pos[-1])
+    mods, key = parse_key(a.key) if a.key else ([], None)
+    folder.mkdir(parents=True, exist_ok=True)
+    frames = []
+    with cua_daemon(), iso(a, name) as live:
+        time.sleep(a.wait)
+        grab(live, str(folder / "pre.png"), a.dim)
+        frames.append({"file": "pre.png", "ms": None})
+        t_key = time.monotonic()
+        # клавишу шлём не дожидаясь ответа: cua-driver отвечает ~1,5 с, а анимация идёт сразу
+        press = key and subprocess.Popen(["cua-driver", "call", "hotkey" if mods else "press_key", json.dumps(dict(
+            pid=live.pid, window_id=live.wid, post_action_wait="none", **({"keys": [*mods, key]} if mods else {"key": key})))],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # без --key просто N кадров с шагом
+        for i in range(a.n):
+            due = t_key + i * a.every / 1000
+            time.sleep(max(0, due - time.monotonic()))
+            t = time.monotonic()
+            f = f"f{i:02d}.png"
+            if not grab(live, str(folder / f), a.dim):
+                die(f"кадр {i} не снялся")
+            frames.append({"file": f, "ms": round((t - t_key) * 1000)})
+        if press:
+            press.wait()
+    json.dump({"key": a.key, "every_ms": a.every, "frames": frames}, open(folder / "frames.json", "w"), indent=1)
+    ribbon([str(folder / f["file"]) for f in frames], str(folder / "ribbon.png"), a.cols, a.thumb)
+    ms = [f["ms"] for f in frames[1:]]
+    print(f"кадров {len(frames)} (первый pre = до клавиши); моменты съёмки, мс после клавиши: {ms}")
+    gaps = [b - a_ for a_, b in zip(ms, ms[1:])]
+    if gaps and min(gaps) > a.every * 1.5:
+        print(f"ВНИМАНИЕ: съёмка кадра занимает ~{min(gaps)} мс, чаще, чем раз в {min(gaps)} мс не выйдет")
+    print(folder / "ribbon.png")
+
+
+# ---------- три стороны: diff, merge, drop
+
+def walk(root):
+    root = Path(root)
+    out = {}
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [d for d in dn if not skip(d)]
+        for f in fn:
+            if not skip(f):
+                p = Path(dp) / f
+                out[str(p.relative_to(root))] = p
+    return out
+
+
+def read(p):
+    try:
+        return Path(p).read_bytes() if p and Path(p).is_file() else None
+    except OSError:
+        return None
+
+
+def diff_patch(old, new, out):
+    """Патч old -> new в формате git (a/ b/, -p1), с двоичными файлами. Возвращает число изменённых файлов.
+    Не diff -ruN: BSD patch -R не воссоздаёт файлы, удалённые патчем, а git apply умеет в обе стороны."""
+    tmp = tempfile.mkdtemp(prefix="nvk-d.")
+    try:
+        clone_into(old, Path(tmp) / "a", git=False)  # git diff --no-index не ходит по ссылкам: нужны настоящие папки, а клон бесплатный
+        clone_into(new, Path(tmp) / "b", git=False)
+        r = subprocess.run(["git", "diff", "--no-index", "--binary", "--no-renames", "a", "b"], cwd=tmp, capture_output=True)
+        if r.returncode > 1:
+            die("git diff: " + r.stderr.decode()[-300:])
+        # git пишет путь как a/<аргумент>/файл: убираем дубль, чтобы патч применялся обычным -p1
+        fix = []
+        for l in r.stdout.split(b"\n"):
+            if l.startswith(b"diff --git "):
+                p1, p2 = l[11:].split(b" ", 1)
+                l = b"diff --git a/" + p1[4:] + b" b/" + p2[4:]
+            elif l.startswith((b"--- a/", b"+++ b/")):
+                l = l[:6] + l[8:]
+            fix.append(l)
+        r.stdout = b"\n".join(fix)
+        Path(out).write_bytes(r.stdout)
+        return sum(1 for l in r.stdout.splitlines() if l.startswith(b"diff --git "))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def patch_ok(patch, tree, reverse):
+    """git apply --check: то же, что patch --dry-run, но в обе стороны. Пустой патч подходит всему."""
+    if not Path(patch).stat().st_size:
+        return True, ""
+    r = subprocess.run(["git", "-C", str(tree), "apply", "--check", *(["-R"] if reverse else []), str(patch)],
+                       capture_output=True, text=True)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()[-300:]
+
+
+def patch_files(patch):
+    return [l.split(" ")[2][2:] for l in Path(patch).read_text(errors="replace").splitlines() if l.startswith("diff --git ")]
+
+
+def base_of(name):
+    b = next((p for p in (BASES / name, BAK / name / "base") if p.is_dir()), None)
+    if not b:
+        die(f"нет базы {BASES / name}: копия сделана не через nvkv-dev clone")
+    ensure_local(b)
+    return b
+
+
+def cmd_diff(a):
+    name, _ = pick(a.pos, 0)
+    d = need_copy(name)
+    out = a.output or BAK / name / f"diff-{stamp()}.patch"
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    n = diff_patch(base_of(name), d, out)
+    files = patch_files(out)
+    print(f"{n} файл(ов) изменено относительно базы; патч: {out}")
+    for f in files[:40]:
+        print("  " + f)
+
+
+def merge_file(ours, base, theirs):
+    with tempfile.TemporaryDirectory() as t:
+        for n, b in (("o", ours), ("b", base), ("t", theirs)):
+            Path(t, n).write_bytes(b)
+        r = subprocess.run(["git", "merge-file", "-p", "-L", "tty7", "-L", "база", "-L", "копия", f"{t}/o", f"{t}/b", f"{t}/t"],
+                           capture_output=True)
+        if r.returncode < 0 or r.returncode > 127:
+            die("git merge-file: " + r.stderr.decode()[-200:])
+        return r.returncode, r.stdout
+
+
+def one_merge(name, apply, store, ov):
+    """ov: что уже «записано» в пробном прогоне прошлыми копиями, чтобы -n показывал настоящие пересечения."""
+    base, theirs_d = base_of(name), need_copy(name)
+    ensure_local(MAIN)
+    bf, tf, of = walk(base), walk(theirs_d), walk(MAIN)
+    res = {"взято": [], "слито": [], "конфликт": [], "уже есть": []}
+    for rel in sorted(set(bf) | set(tf)):
+        b, t, o = read(bf.get(rel)), read(tf.get(rel)), (ov[rel] if rel in ov else read(of.get(rel)))
+        if b == t:
+            continue
+        if t == o:
+            res["уже есть"].append(rel)
+            continue
+        new = None
+        if o == b:
+            kind, new = "взято", t
+        elif b is not None and t is not None and o is not None and b"\0" not in b + o + t:
+            n, new = merge_file(o, b, t)
+            kind = "слито" if n == 0 else "конфликт"
+            if n == 0 and new == o:
+                res["уже есть"].append(rel)
+                continue
+            if n:
+                dst = store / "conflicts" / name / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(new)
+                res["конфликт"].append(f"{rel} ({n} мест)")
+                continue
+        else:
+            res["конфликт"].append(rel + " (файл добавлен, удалён или двоичный с обеих сторон)")
+            continue
+        res[kind].append(rel)
+        if not apply:
+            ov[rel] = new
+        else:
+            dst = MAIN / rel
+            if o is not None:
+                prev = store / "prev" / rel
+                prev.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, prev)  # что было в tty7 до сведения
+            if new is None:
+                dst.unlink()
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(new)
+                if tf.get(rel):
+                    shutil.copymode(tf[rel], dst)
+    return res
+
+
+def cmd_merge(a):
+    store = BAK / "merge" / stamp()
+    lines, bad, ov = [], 0, {}
+    for name in a.names:
+        res = one_merge(name, not a.dry_run, store, ov)
+        lines.append(f"## {name}" + (" (пробный прогон, tty7 не тронут)" if a.dry_run else ""))
+        for k, v in res.items():
+            lines.append(f"- {k}: {len(v)}")
+            lines += ["    " + f for f in v[:60]]
+        bad += len(res["конфликт"])
+    rep = "\n".join(lines)
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "REPORT.md").write_text(rep + "\n")
+    print(rep + f"\nотчёт и прежние версии файлов tty7: {store}")
+    if bad:
+        print(f"КОНФЛИКТОВ {bad}: в tty7 они не записаны, версии с маркерами лежат в {store}/conflicts/ИМЯ/", file=sys.stderr)
+        return 3
+
+
+def cmd_drop(a):
+    d = need_copy(a.name)
+    base = base_of(a.name)
+    patch = BAK / a.name / f"final-{stamp()}.patch"
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    n = diff_patch(base, d, patch)
+    ok_copy, e1 = patch_ok(patch, d, reverse=True)       # патч действительно описывает копию
+    ok_base, e2 = patch_ok(patch, base, reverse=False)   # и из базы воспроизводит её
+    merged, _ = patch_ok(patch, MAIN, reverse=True) if n else (True, "")
+    print(f"патч {patch}: {n} файл(ов); -R на копии: {'ok' if ok_copy else 'НЕТ ' + e1}; на базе: {'ok' if ok_base else 'НЕТ ' + e2}; "
+          f"сведён в tty7: {'да' if merged else 'не подтверждено'}")
+    if not (ok_copy and ok_base):
+        die("патч не прошёл проверку, копию не трогаю", 2)
+    if not merged and not a.force:
+        die("правки копии не найдены в tty7 (не сведена?). Сначала merge или --force: тогда они останутся только в патче", 2)
+    if not a.yes:
+        print("--yes не указан: ничего не убрано")
+        return 1
+    trash = HOME / ".Trash"
+    trash.mkdir(exist_ok=True)
+    moved = [to_trash(p, trash) for p in (d, BUILDS / a.name) if p.exists()]
+    if not all(moved):
+        print(f"убрано не всё (см. выше); патч: {patch}; база: {base}")
+        return 6
+    print(f"копия в Корзине, патч остался: {patch}; база: {base}")
+
+
+# ---------- ship
+
+def panes():
+    try:
+        r = subprocess.run([NVKV, "pane", "ls", "--json"], capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            return len(json.loads(r.stdout).get("panes", []))
+    except Exception:
+        pass
+    return None
+
+
+def daemon_alive():
+    try:
+        return subprocess.run([NVKV, "server", "status"], capture_output=True, timeout=20).returncode == 0
+    except Exception:
+        return False
+
+
+def sign_id():
+    f = ROOT / ".sign-id"
+    return os.environ.get("NVKV_SIGN_ID") or (f.read_text().strip() if f.is_file() else None)
+
+
+def codesign_shim(ident):
+    d = tempfile.mkdtemp(prefix="nvk-sign.")
+    p = Path(d) / "codesign"
+    # stable-id: подпись остаётся ad-hoc, но с явным требованием «identifier = тот же» вместо cdhash (не нужен ни сертификат, ни пароль)
+    p.write_text("#!/usr/bin/env python3\nimport os, subprocess, sys\na = sys.argv[1:]\nI = " + repr(ident) + "\n"
+                 "r = os.environ.get('NVKV_REAL_CODESIGN', '/usr/bin/codesign')\n"
+                 "for i, x in enumerate(a[:-1]):\n    if x in ('-s', '--sign') and a[i + 1] == '-':\n"
+                 "        if I != 'stable-id':\n            a[i + 1] = I\n            break\n"
+                 "        out = subprocess.run([r, '-dv', a[-1]], capture_output=True, text=True).stderr\n"
+                 "        ids = [l[11:] for l in out.splitlines() if l.startswith('Identifier=')]\n"
+                 "        a.insert(0, '-r=designated => identifier \"%s\"' % (ids[0] if ids else os.path.basename(a[-1])))\n"
+                 "        break\nos.execv(r, [r] + a)\n")
+    p.chmod(0o755)
+    return d
+
+
+def cmd_ship(a):
+    st = stamp()
+    d = BAK / "ship" / st
+    last = BAK / "ship" / "last-src"
+    ensure_local(MAIN, last)
+    d.mkdir(parents=True)
+    prev = last
+    if not last.is_dir() and (MAIN / ".git").exists():  # первый раз: «до» это git HEAD
+        prev = d / "head"
+        prev.mkdir()
+        subprocess.run(f"git -C {MAIN} archive HEAD | tar -x -C {prev}", shell=True, check=True)
+    snap = d / "src"
+    clone_into(MAIN, snap, git=False)
+    if not prev.is_dir():  # основная копия без .git (рабочая в Caches): «до» нет, патч отката исходников пуст
+        prev = snap
+        print("в основной копии нет .git: патч отката исходников пуст, откат бинарников: nvkv-ship --rollback")
+    patch = d / "rollback.patch"
+    n = diff_patch(prev, snap, patch)
+    ok, err = patch_ok(patch, MAIN, reverse=True)
+    files = patch_files(patch)
+    (d / "files.txt").write_text("\n".join(files) + "\n")
+    print(f"патч отката: {patch}\n  файлов {n}, откат: git -C {MAIN} apply -R {patch}\n  проверка git apply -R --check (аналог patch -R --dry-run): {'ok' if ok else 'НЕТ: ' + err}")
+    for f in files[:15]:
+        print("   " + f)
+    if len(files) > 15:
+        print(f"   ... ещё {len(files) - 15} (список: {d}/files.txt)")
+    if not ok:
+        die("патч отката не проходит на текущем tty7, установку не начинаю", 2)
+    n0 = panes()
+    print("панелей до установки: " + ("не посчитать" if n0 is None else str(n0)))
+    env = dict(os.environ, SHIP_REPO=str(MAIN))
+    ident = sign_id()
+    if ident:
+        env["PATH"] = codesign_shim(ident) + os.pathsep + env["PATH"]
+        print(f"подпись: {ident!r} вместо ad-hoc")
+    if not a.no_build and not a.dry_run:
+        env.pop("CARGO_TARGET_DIR", None)  # nvkv-ship берёт бинарники из tty7/target/release
+        print("сборка release под замком (nvkv-ship потом найдёт её готовой)")
+        rc = subprocess.run([ONEBUILD, "cargo", "build", "--release", "--offline"], cwd=MAIN, env=env).returncode
+        if rc:
+            die(f"сборка упала (код {rc}), установку не начинаю", rc)
+    cmd = [SHIP, *(["--dry-run"] if a.dry_run else ["--yes"]), *(["--note", a.note] if a.note else [])]
+    rc = subprocess.run(cmd, env=env).returncode
+    if rc or a.dry_run:
+        return rc
+    shutil.rmtree(last, ignore_errors=True)
+    os.replace(snap, last)  # база следующего патча отката: что именно сейчас установлено
+    n1 = None
+    for _ in range(a.wait // 3):
+        time.sleep(3)
+        n1 = panes()
+        if n1 is not None and daemon_alive():
+            break
+    alive_ = daemon_alive()
+    print(f"после: демон {'жив' if alive_ else 'НЕ ОТВЕЧАЕТ'}, панелей {n1} (было {n0})")
+    if not alive_ or n1 is None or (n0 is not None and n1 != n0):
+        print(f"ПРОВЕРКА НЕ ПРОШЛА. Откат бинарников: nvkv-ship --rollback --yes; откат исходников: git -C {MAIN} apply -R {patch}",
+              file=sys.stderr)
+        return 4
+    print("ok: демон жив, число панелей то же")
+
+
+# ---------- подпись
+
+SIGN_HELP = """Постоянная подпись, чтобы macOS не считала каждую сборку новым приложением (доступ к Documents не слетал).
+Причина: ad-hoc подпись ("-") даёт требование «cdhash = хеш этого бинарника», он меняется с каждой сборкой.
+Проверено на пробных файлах: у ad-hoc два разных бинарника дают два разных cdhash.
+
+Путь А, без пароля и без окон (сначала его):
+  nvkv-dev sign --use stable-id
+  Подпись остаётся ad-hoc, но с требованием: designated => identifier "com.github.tty7" (id берётся из самой подписи).
+  Проверено: codesign --verify проходит, требование одно и то же у разных бинарников.
+  НЕ проверено: принимает ли такое требование TCC (окно доступа к папкам можно получить только у Глеба).
+  Проверка после ближайшей установки: codesign -dr - ~/Applications/nvkv.app  (должно быть identifier, не cdhash),
+  потом ещё одна установка: если панели не просят доступ к Documents заново, путь работает.
+
+Путь Б, настоящий сертификат (если А не помог). Проверено: самоподписанный сертификат без доверия для codesign
+невидим («no identity found», в связке такой «nvkv local signing» уже есть и помечен CSSMERR_TP_NOT_TRUSTED).
+Что делает Глеб один раз (нужен пароль входа):
+  1. Связка ключей > сертификат «nvkv local signing» (нет: Ассистент сертификации > Создать сертификат, тип «Подпись кода»,
+     самоподписанный корневой) > Свойства > Доверие > «Подпись кода: Always Trust», ввести пароль.
+  2. nvkv-dev sign --use "nvkv local signing", затем nvkv-dev sign --test (первый раз спросит доступ к ключу: «Всегда разрешать»).
+  3. Один раз после включения панели спросят доступ (личность сменилась), дальше нет.
+Выключить: nvkv-dev sign --off."""
+
+
+def cmd_sign(a):
+    if a.use:
+        out = sh("security", "find-identity", "-v", "-p", "codesigning").stdout
+        if a.use != "stable-id" and a.use not in out:
+            die(f"среди доверенных личностей нет {a.use!r} (недоверенные codesign не видит, см. nvkv-dev sign):\n{out}")
+        (ROOT / ".sign-id").write_text(a.use + "\n")
+        print("ship будет подписывать: " + a.use)
+    elif a.test:
+        ident = sign_id() or die("сначала nvkv-dev sign --use ИМЯ")
+        shim = codesign_shim(ident)
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                for n in ("echo", "ls"):  # два разных бинарника: требование у них должно совпасть
+                    shutil.copy("/bin/" + n, f"{t}/{n}")
+                    r = sh(f"{shim}/codesign", "--force", "--sign", "-", f"{t}/{n}")
+                    print(n, (r.stdout + r.stderr).strip() or "подписано")
+                    o = sh("codesign", "-dr", "-", f"{t}/{n}")
+                    print("  " + next((l for l in (o.stdout + o.stderr).splitlines() if "designated" in l), "?"))
+        finally:
+            shutil.rmtree(shim, ignore_errors=True)
+    elif a.off:
+        (ROOT / ".sign-id").unlink(missing_ok=True)
+        print("ship снова подписывает ad-hoc")
+    else:
+        print(SIGN_HELP)
+        print("\nсейчас: " + (sign_id() or "ad-hoc (личность не выбрана)"))
+        print(sh("security", "find-identity", "-p", "codesigning").stdout)
+
+
+def cmd_seed(a):
+    """Положить в общий target готовые зависимости из tty7/target.noindex (APFS-клон, места не занимает)."""
+    TARGET.mkdir(parents=True, exist_ok=True)
+    for prof in a.profiles:
+        s, d = MAIN / "target.noindex" / prof, TARGET / prof
+        if s.is_dir() and not d.exists():
+            subprocess.run(["cp", "-cR", str(s), str(d)], check=True)
+            print("скопировано: " + prof)
+        else:
+            print(f"пропущено {prof}: нет источника или уже есть")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="nvkv-dev", description=__doc__.split("\n\n")[0] + "\n\n" + __doc__.split("\n\n")[1],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="Шпаргалка: ~/Documents/Projects/orchestration/NVKV-DEV.md")
+    s = p.add_subparsers(dest="sub", required=True, metavar="КОМАНДА")
+
+    def add(name, fn, help, pos=None, **kw):
+        sp = s.add_parser(name, help=help, description=help)
+        sp.set_defaults(fn=fn)
+        if pos:
+            sp.add_argument("pos", nargs="*", metavar=pos)
+        return sp
+
+    sp = add("clone", cmd_clone, "APFS-копия tty7 для исполнителя + база для сведения (backups/dev/ИМЯ/base)")
+    sp.add_argument("name", metavar="ИМЯ")
+    sp.add_argument("--src", help="копировать не с tty7, а с другой копии")
+    sp = add("adopt", cmd_adopt, "назначить базу копии, сделанной не через clone (папка или .tgz)")
+    sp.add_argument("name", metavar="ИМЯ")
+    sp.add_argument("--base", required=True, help="папка или .tgz с исходниками на момент разветвления")
+    sp = add("check", cmd_check, "cargo check --bin tty7-app под замком, общий target", "[ИМЯ]")
+    sp = add("test", cmd_test, "cargo test --release --bin tty7-app ФИЛЬТР под замком (--fast: быстрый профиль)", "[ИМЯ] ФИЛЬТР")
+    sp.add_argument("--fast", action="store_true", help="быстрый профиль вместо release")
+    sp = add("build", cmd_build, "сборка tty7-app и tty7 в builds/ИМЯ; по умолчанию быстрый профиль fast", "[ИМЯ]")
+    sp.add_argument("--release", action="store_true", help="полный release (тяжело: делает главный на сведённой копии)")
+    for n, fn, h, pos in (("run", cmd_run, "изолированный запуск, окно остаётся открытым", "[ИМЯ]"),
+                          ("shot", cmd_shot, "снимок окна в PNG", "[ИМЯ] ФАЙЛ"),
+                          ("frames", cmd_frames, "серия кадров анимации + склейка ribbon.png", "[ИМЯ] ПАПКА")):
+        sp = add(n, fn, h, pos)
+        sp.add_argument("--bin", help="папка с tty7-app и tty7 вместо builds/ИМЯ")
+        sp.add_argument("--dark", action="store_true", help="тёмная тема")
+        if n == "run":
+            sp.add_argument("--seconds", type=int, default=0, help="закрыть само через N с")
+        else:
+            sp.add_argument("--wait", type=float, default=6, help="пауза после запуска, с (6)")
+        sp.add_argument("--sidebar", action="store_true", help="сайдбар слева и раскрыт")
+        sp.add_argument("--usage", action="store_true", help="подложить usage.json: лимиты и одна сессия")
+        sp.add_argument("--env", action="append", metavar="КЛЮЧ=ЗНАЧЕНИЕ", help="переменная окружения приложению (можно несколько раз)")
+        if n == "frames":
+            sp.add_argument("--key", help='клавиша, например "alt-cmd-2"; без неё просто N кадров с шагом')
+            sp.add_argument("--n", type=int, default=12, help="кадров после нажатия (12)")
+            sp.add_argument("--every", type=int, default=40, help="шаг, мс (40); реальный предел задаёт скорость снимка")
+            sp.add_argument("--dim", type=int, default=0, help="длинная сторона кадра, px (0: полный размер; меньше значит быстрее)")
+            sp.add_argument("--cols", type=int, default=4, help="колонок в склейке (4)")
+            sp.add_argument("--thumb", type=int, default=480, help="ширина кадра в склейке (480)")
+    sp = add("diff", cmd_diff, "что изменено в копии относительно базы (патч + список)", "[ИМЯ]")
+    sp.add_argument("-o", "--output")
+    sp = add("merge", cmd_merge, "трёхстороннее сведение копий в tty7 (база, tty7, копия) с отчётом")
+    sp.add_argument("names", nargs="+", metavar="ИМЯ")
+    sp.add_argument("-n", "--dry-run", action="store_true", help="только отчёт, tty7 не трогать")
+    sp = add("drop", cmd_drop, "убрать копию в Корзину после проверки патча (без --yes только проверка)")
+    sp.add_argument("name", metavar="ИМЯ")
+    sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--force", action="store_true", help="убрать, даже если правки не найдены в tty7")
+    sp = add("ship", cmd_ship, "патч отката + проверка, сборка под замком, nvkv-ship, проверка демона и панелей")
+    sp.add_argument("--dry-run", action="store_true", help="патч и проверка настоящие, остальное только печать")
+    sp.add_argument("--no-build", action="store_true", help="не собирать до nvkv-ship")
+    sp.add_argument("--note", help="строка для CHANGELOG")
+    sp.add_argument("--wait", type=int, default=45, help="сколько ждать демон после установки, с (45)")
+    sp = add("sign", cmd_sign, "постоянная подпись nvkv.app: что сделать Глебу, --use ИМЯ, --test, --off")
+    sp.add_argument("--use"), sp.add_argument("--test", action="store_true"), sp.add_argument("--off", action="store_true")
+    sp = add("seed", cmd_seed, "положить готовые зависимости tty7/target.noindex в общий target (клон)")
+    sp.add_argument("profiles", nargs="*", default=["release", "debug"])
+    sp = s.add_parser("_locked")
+    sp.set_defaults(fn=cmd__locked)
+    sp.add_argument("--cwd"), sp.add_argument("--label"), sp.add_argument("--name"), sp.add_argument("--collect")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER)
+    argv = sys.argv[1:]  # флаги без значения можно писать где угодно: nvkv-dev test look --fast ФИЛЬТР
+    i = next((k for k, x in enumerate(argv) if not x.startswith("-")), None)
+    if i is not None:
+        flags = [x for x in argv[i + 1:] if x in ("--fast", "--release", "--dry-run", "-n", "--dark", "--yes", "--force", "--no-build", "--sidebar", "--usage")]
+        argv = argv[:i + 1] + flags + [x for x in argv[i + 1:] if x not in flags]
+    a, extra = p.parse_known_args(argv)  # лишнее уходит в cargo: nvkv-dev check ИМЯ --features x
+    a.extra = extra
+    if a.sub == "_locked" and a.cmd[:1] == ["--"]:
+        a.cmd = a.cmd[1:]
+    sys.exit(a.fn(a) or 0)
+
+
+if __name__ == "__main__":
+    main()

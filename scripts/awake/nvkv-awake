@@ -1,0 +1,419 @@
+#!/bin/bash
+# nvkv-awake: держит мак бодрым без дисплея, пока у агентов nvkv есть работа.
+#
+# При закрытой крышке и без внешнего монитора macOS уходит в сон даже с
+# caffeinate, поэтому единственный рабочий механизм это
+# "pmset -a disablesleep 1" (нужен root) плюс "pmset displaysleepnow",
+# чтобы дисплей не горел. Команды pmset запускаются через "sudo -n", то есть
+# без пароля: право даёт /etc/sudoers.d/nvkv-awake (см. install-sudoers).
+#
+# Работа это живая метка в ~/.local/state/agent-busy/ (их ставят хуки Claude и
+# расширение pi через ~/bin/agent-busy) или подчат в статусе busy/waiting/
+# starting. Работы нет IDLE секунд подряд: disablesleep 0 и сон, если крышка
+# закрыта. Работает под launchd (install), поэтому "работает всегда".
+#
+#   nvkv-awake daemon
+#   nvkv-awake status
+#   nvkv-awake install
+#   nvkv-awake uninstall
+#   nvkv-awake install-sudoers
+
+set -u
+
+PMSET=${PMSET:-/usr/bin/pmset}
+SUDO=${SUDO:-/usr/bin/sudo}
+SUBCHAT=${SUBCHAT:-$HOME/bin/subchat}
+LABEL_DIR=${AGENT_BUSY_DIR:-$HOME/.local/state/agent-busy}
+LOG=${LOG:-$HOME/Library/Logs/nvkv-awake.log}
+STATE_DIR=$HOME/.local/state/nvkv-awake
+PIDFILE=$STATE_DIR/daemon.pid
+LABEL=local.nvkv-awake
+PLIST=$HOME/Library/LaunchAgents/$LABEL.plist
+BIN=$HOME/bin/nvkv-awake
+
+SELF=$0
+case $SELF in
+    /*) ;;
+    *) SELF=$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF") ;;
+esac
+
+# Заряд, ниже которого работа отпускается, если мак на батарее.
+BATTERY_FLOOR=15
+# Сколько секунд работы нет, прежде чем отпустить.
+IDLE=${IDLE:-60}
+# Интервал цикла daemon.
+INTERVAL=${INTERVAL:-15}
+# Метка с PID 0 живёт не дольше трёх часов: иначе забытый файл держал бы мак
+# вечно.
+LABEL_MAX_AGE=10800
+WORK_STATUSES='busy|waiting|starting'
+
+log() {
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
+    # В терминале то же самое в stderr; под launchd молчим, там лог это файл.
+    if [ -t 2 ]; then
+        printf 'nvkv-awake: %s\n' "$*" >&2
+    fi
+    return 0
+}
+
+say() {
+    printf 'nvkv-awake: %s\n' "$*" >&2
+}
+
+# --- чтение состояния: всё без sudo -----------------------------------------
+
+sleep_disabled() {
+    $PMSET -g 2>/dev/null | awk '/^[[:space:]]*SleepDisabled/ {print $2; exit}'
+}
+
+lid_closed() {
+    ioreg -r -k AppleClamshellState 2>/dev/null | grep -q '"AppleClamshellState" = Yes'
+}
+
+on_battery() {
+    $PMSET -g batt 2>/dev/null | head -1 | grep -q "'Battery Power'"
+}
+
+battery_percent() {
+    $PMSET -g batt 2>/dev/null | grep -o '[0-9][0-9]*%' | head -1 | tr -d '%'
+}
+
+# Заряд ниже порога и мак не на сети: работать нельзя, иначе не проснёмся.
+battery_low() {
+    local level
+    level=$(battery_percent)
+    [ -n "$level" ] || return 1
+    on_battery || return 1
+    [ "$level" -lt "$BATTERY_FLOOR" ]
+}
+
+# 0 и 1 не pid: kill -0 0 это своя группа процессов, а 1 это launchd. Оба
+# дали бы вечное "работа идёт" и disablesleep 1 до нуля батареи.
+pid_alive() {
+    local pid=${1:-}
+    case $pid in
+        ''|*[!0-9]*) return 1 ;;
+        0|1) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null
+}
+
+# Число живых меток. Файл = метка, внутри PID. Метка с PID 0 живёт, пока файл
+# моложе LABEL_MAX_AGE, иначе живёт, пока живёт процесс. Мёртвые удаляем.
+alive_labels() {
+    local n=0 f pid age now
+    [ -d "$LABEL_DIR" ] || { echo 0; return 0; }
+    now=$(date '+%s')
+    for f in "$LABEL_DIR"/*; do
+        [ -f "$f" ] || continue
+        pid=$(tr -dc '0-9' <"$f" 2>/dev/null)
+        [ -n "$pid" ] || pid=0
+        if [ "$pid" = 0 ]; then
+            age=$((now - $(stat -f %m "$f" 2>/dev/null || echo "$now")))
+            if [ "$age" -lt "$LABEL_MAX_AGE" ]; then
+                n=$((n + 1))
+            else
+                rm -f "$f"
+            fi
+        elif pid_alive "$pid"; then
+            n=$((n + 1))
+        else
+            rm -f "$f"
+        fi
+    done
+    echo "$n"
+}
+
+# Число подчатов в статусе busy/waiting/starting. Формат `subchat list --all`:
+#   имя(20) kind(9) статус(9) %панель примечание
+# Имя может быть с пробелами (pi пишет название чата как есть), поэтому статус
+# берём как поле перед панелью, а не по номеру колонки и не по kind: панель
+# (%153, %-) единственное поле с "%" до примечания, примечание идёт после неё.
+# Незнакомый статус работой не считается: пусть лучше мак уснёт, чем садится.
+busy_chats() {
+    local listing
+    listing=$("$SUBCHAT" list --all 2>/dev/null) || listing=
+    printf '%s\n' "$listing" | awk -v work="^($WORK_STATUSES)\$" '
+        {
+            if (NF < 3) next
+            for (i = 2; i <= NF; i++) if ($i ~ /^%/) break
+            if (i > NF || i < 2) next
+            if ($(i - 1) ~ work) n++
+        }
+        END { print n + 0 }'
+}
+
+# --- sudo pmset --------------------------------------------------------------
+
+# Без пароля: право выдано sudoers-правилом.
+set_disablesleep() {
+    $SUDO -n $PMSET -a disablesleep "$1"
+}
+
+display_sleep() {
+    $SUDO -n $PMSET displaysleepnow
+}
+
+sleep_now() {
+    $SUDO -n $PMSET sleepnow
+}
+
+sudo_hint() {
+    say "нет права без пароля на pmset. Поставь правило и повтори:"
+    say "  nvkv-awake install-sudoers | sudo tee /etc/sudoers.d/nvkv-awake >/dev/null && sudo chmod 0440 /etc/sudoers.d/nvkv-awake && sudo visudo -cf /etc/sudoers.d/nvkv-awake"
+}
+
+# --- daemon ------------------------------------------------------------------
+
+# held это наше намерение, а не прочитанное состояние: sleep_disabled нужен
+# только чтобы заметить, что disablesleep сбросил кто-то другой.
+HELD=0
+STOP_SAID=
+
+release() {
+    local why=$1
+    if [ "$(sleep_disabled)" = 1 ] || [ "$HELD" = 1 ]; then
+        if set_disablesleep 0; then
+            HELD=0
+            log "daemon: disablesleep 0 ($why)"
+        else
+            log "daemon: не смог вернуть disablesleep 0 ($why) — верни вручную: sudo pmset -a disablesleep 0"
+        fi
+    fi
+    rm -f "$PIDFILE"
+}
+
+on_exit() {
+    trap - EXIT INT TERM HUP
+    release "${STOP_SAID:-выход}"
+}
+
+on_signal() {
+    STOP_SAID="сигнал $1"
+    exit 130
+}
+
+cmd_daemon() {
+    mkdir -p "$STATE_DIR" "$(dirname "$LOG")" 2>/dev/null
+
+    if [ -f "$PIDFILE" ] && pid_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
+        say "daemon уже идёт (pid $(cat "$PIDFILE")), второй не нужен"
+        return 0
+    fi
+    echo $$ >"$PIDFILE"
+    trap on_exit EXIT
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    trap 'on_signal HUP' HUP
+
+    local labels busy work why idle=0 low=0 low_said=0 disp_fail=0
+    while :; do
+        work=0
+        why=
+        labels=$(alive_labels)
+        busy=$(busy_chats)
+        [ "$labels" -gt 0 ] && { work=1; why="метки: $labels"; }
+        [ "$busy" -gt 0 ] && { work=1; why="${why:+$why, }подчатов занято: $busy"; }
+
+        # Низкий заряд без сети отменяет работу: иначе мак не проснётся.
+        low=0
+        battery_low && low=1
+        if [ "$low" = 1 ]; then
+            if [ "$work" = 1 ] && [ "$low_said" = 0 ]; then
+                why="заряд $(battery_percent)% без сети"
+                low_said=1
+            fi
+            work=0
+        else
+            low_said=0
+        fi
+
+        if [ "$work" = 1 ]; then
+            idle=0
+            if [ "$HELD" != 1 ]; then
+                if set_disablesleep 1; then
+                    HELD=1
+                    log "daemon: disablesleep 1 ($why)"
+                else
+                    log "daemon: не смог выставить disablesleep 1 ($why)"
+                    sudo_hint
+                fi
+            elif [ "$(sleep_disabled)" = 0 ]; then
+                if set_disablesleep 1; then
+                    HELD=1
+                    log "daemon: disablesleep вернулся в 0, снова 1"
+                fi
+            fi
+            # Дисплей гасим каждый цикл: при закрытой крышке он не должен
+            # гореть, а лишний вызов дёшев.
+            if lid_closed; then
+                if ! display_sleep >/dev/null 2>&1; then
+                    if [ "$disp_fail" = 0 ]; then
+                        log "daemon: pmset displaysleepnow не сработал"
+                        disp_fail=1
+                    fi
+                fi
+            fi
+        else
+            idle=$((idle + INTERVAL))
+            if [ "$HELD" = 1 ] && [ "$idle" -ge "$IDLE" ]; then
+                release "работы нет ${idle}с${why:+, $why}"
+                if lid_closed; then
+                    if sleep_now; then
+                        log "daemon: крышка закрыта, pmset sleepnow"
+                    else
+                        log "daemon: не смог уснуть: sudo -n pmset sleepnow"
+                    fi
+                fi
+            fi
+        fi
+
+        sleep "$INTERVAL"
+    done
+}
+
+# --- status ------------------------------------------------------------------
+
+cmd_status() {
+    local disabled lid=открыта power=сеть level busy labels daemon=нет
+    disabled=$(sleep_disabled)
+    lid_closed && lid=закрыта
+    on_battery && power=батарея
+    level=$(battery_percent)
+    busy=$(busy_chats)
+    labels=$(alive_labels)
+    if [ -f "$PIDFILE" ] && pid_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
+        daemon="да (pid $(cat "$PIDFILE"))"
+    fi
+
+    printf 'disablesleep:    %s\n' "${disabled:-неизвестно}"
+    printf 'крышка:          %s\n' "$lid"
+    printf 'питание:         %s, заряд %s\n' "$power" "${level:+$level%}"
+    printf 'метки агентов:   %s (%s)\n' "$labels" "$LABEL_DIR"
+    printf 'подчатов занято: %s\n' "$busy"
+    printf 'daemon:          %s\n' "$daemon"
+    printf 'лог:             %s\n' "$LOG"
+}
+
+# --- install / uninstall -----------------------------------------------------
+
+cmd_install() {
+    local uid
+    uid=$(id -u)
+    mkdir -p "$HOME/bin" "$(dirname "$PLIST")" "$(dirname "$LOG")" "$STATE_DIR" || return 1
+    if [ "$SELF" != "$BIN" ]; then
+        install -m 0755 "$SELF" "$BIN" || return 1
+    fi
+    cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$BIN</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+    plutil -lint "$PLIST" || return 1
+    # Старый агент мог остаться загруженным: bootstrap на нём падает.
+    launchctl bootout "gui/$uid/$LABEL" 2>/dev/null
+    if ! launchctl bootstrap "gui/$uid" "$PLIST"; then
+        say "launchctl bootstrap не сработал, агент не загружен"
+        return 1
+    fi
+    say "поставлено: $BIN, $PLIST; лог $LOG"
+}
+
+cmd_uninstall() {
+    local uid
+    uid=$(id -u)
+    launchctl bootout "gui/$uid/$LABEL" 2>/dev/null || say "агент не был загружен"
+    rm -f "$PLIST"
+    rm -f "$PIDFILE"
+    if set_disablesleep 0; then
+        log "uninstall: disablesleep 0"
+    else
+        say "не смог вернуть disablesleep 0 — верни вручную: sudo pmset -a disablesleep 0"
+    fi
+    say "снято: агент $LABEL и $PLIST"
+}
+
+# --- install-sudoers ---------------------------------------------------------
+
+cmd_install_sudoers() {
+    local user
+    user=$(id -un)
+    cat <<EOF
+# /etc/sudoers.d/nvkv-awake
+# Разрешает пользователю $user без пароля ровно четыре команды pmset,
+# которыми пользуется nvkv-awake daemon. Больше ничего.
+$user ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset sleepnow, /usr/bin/pmset displaysleepnow
+
+# Поставить (нужен пароль, поэтому делает человек, а не скрипт):
+#   nvkv-awake install-sudoers | sudo tee /etc/sudoers.d/nvkv-awake >/dev/null
+#   sudo chmod 0440 /etc/sudoers.d/nvkv-awake
+# Проверить синтаксис до применения и после:
+#   sudo visudo -cf /etc/sudoers.d/nvkv-awake
+# Откатить: sudo rm /etc/sudoers.d/nvkv-awake
+EOF
+}
+
+# --- разбор команд -----------------------------------------------------------
+
+usage() {
+    cat <<EOF
+nvkv-awake: мак работает при закрытой крышке, пока у агентов nvkv есть работа.
+
+  nvkv-awake daemon
+      Цикл раз в $INTERVAL с (launchd запускает его всегда). Есть работа:
+      sudo -n pmset -a disablesleep 1, при закрытой крышке ещё
+      pmset displaysleepnow. Работы нет $IDLE с подряд: disablesleep 0 и, если
+      крышка закрыта, pmset sleepnow. Заряд ниже $BATTERY_FLOOR% без сети:
+      отпускает. Выход (в том числе по сигналу) всегда возвращает
+      disablesleep 0. Каждое переключение пишется в $LOG.
+
+  nvkv-awake status
+      disablesleep, крышка, питание, живые метки, занятые подчаты, daemon. Без sudo.
+
+  nvkv-awake install
+      Копирует скрипт в $BIN, кладёт $PLIST,
+      launchctl bootstrap gui/\$(id -u). Дальше daemon работает всегда.
+
+  nvkv-awake uninstall
+      launchctl bootout, удаляет plist, возвращает disablesleep 0.
+
+  nvkv-awake install-sudoers
+      Напечатать (не ставить) строку для /etc/sudoers.d/nvkv-awake и visudo -cf.
+
+Работа это живая метка в $LABEL_DIR
+(файл с PID; PID 0 живёт 3 часа, иначе живёт процесс) или подчат в статусе
+busy/waiting/starting по $SUBCHAT list --all. Мёртвые метки daemon удаляет.
+EOF
+}
+
+main() {
+    local cmd=${1:-}
+    [ $# -gt 0 ] && shift
+    case $cmd in
+        daemon) cmd_daemon ;;
+        status) cmd_status ;;
+        install) cmd_install ;;
+        uninstall) cmd_uninstall ;;
+        install-sudoers) cmd_install_sudoers ;;
+        ''|-h|--help|help) usage ;;
+        *) say "нет такой команды: $cmd"; usage >&2; return 2 ;;
+    esac
+}
+
+main "$@"

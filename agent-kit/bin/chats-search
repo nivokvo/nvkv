@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""chats-search: full-text search over Claude Code, DeepSeek/pi and subchat sessions.
+Index: ~/.local/state/chat-search/index.db (SQLite FTS5), updated incrementally per query."""
+import argparse, glob, json, os, re, sqlite3, sys, time
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+SRC = [  # (source, glob)
+    ("claude", HOME + "/.claude/projects/*/*.jsonl"),
+    ("deepseek", HOME + "/.pi/deepseek/sessions/*/*.jsonl"),
+    ("subchat", HOME + "/.config/tty7/subchats/*.jsonl"),
+]
+CHATS_JSON = HOME + "/.config/tty7/chats.json"
+DB = os.environ.get("CHATS_SEARCH_DB", HOME + "/.local/state/chat-search/index.db")
+REM = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+CAP = 30000  # chars per message kept; shortcut: long pastes are cut, raise if needed
+
+
+def ts_of(v, default):
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, str):
+        try:
+            return int(datetime.fromisoformat(v).timestamp())
+        except ValueError:
+            pass
+    return default
+
+
+def blocks_text(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def parse_line(source, d):
+    """-> (who, text, ts_raw, meta dict) or None"""
+    if source == "subchat":
+        return ("user" if d.get("way") == "down" else "assistant", d.get("text") or "", d.get("at"), {})
+    if source == "claude":
+        t = d.get("type")
+        meta = {}
+        if d.get("cwd"):
+            meta["cwd"] = d["cwd"]
+        if t in ("ai-title", "custom-title"):
+            meta["title"] = d.get("aiTitle") or d.get("customTitle") or ""
+            return None if not meta["title"] else ("", "", None, meta)
+        if t not in ("user", "assistant") or d.get("isMeta"):
+            return ("", "", None, meta) if meta else None
+        m = d.get("message") or {}
+        return (t, blocks_text(m.get("content")), d.get("timestamp"), meta)
+    # deepseek / pi
+    t = d.get("type")
+    if t == "session":
+        return ("", "", None, {"cwd": d.get("cwd", "")})
+    if t == "session_info" and d.get("name"):
+        return ("", "", None, {"title": d["name"]})
+    if t == "message":
+        m = d.get("message") or {}
+        if m.get("role") in ("user", "assistant"):
+            return (m["role"], blocks_text(m.get("content")), d.get("timestamp"), {})
+    return None
+
+
+def connect():
+    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    db = sqlite3.connect(DB, timeout=60)
+    db.executescript("""
+    PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
+    CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, id INTEGER UNIQUE, source TEXT, sid TEXT,
+        project TEXT, title TEXT, size INT, mtime REAL, pos INT);
+    CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, fid INT, ts INT, who TEXT, text TEXT);
+    CREATE INDEX IF NOT EXISTS msg_fid ON msg(fid);
+    CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='msg', content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2');
+    """)
+    return db
+
+
+def drop_file_rows(db, fid):
+    db.execute("INSERT INTO fts(fts,rowid,text) SELECT 'delete',id,text FROM msg WHERE fid=?", (fid,))
+    db.execute("DELETE FROM msg WHERE fid=?", (fid,))
+
+
+def index_file(db, source, path, st, row, titles):
+    sid = os.path.basename(path)[:-6]
+    if source == "deepseek":  # name: <timestamp>_<uuid>.jsonl
+        sid = sid.split("_")[-1]
+    if row and st.st_size >= row[1]:
+        fid, pos, project, title = row[0], row[3], row[4], row[5]
+    else:  # new file, or shrank: full reindex
+        if row:
+            drop_file_rows(db, row[0])
+            db.execute("DELETE FROM files WHERE path=?", (path,))
+        cur = db.execute("INSERT INTO files(path,source,sid,project,title,size,mtime,pos) VALUES(?,?,?,?,?,?,?,0)",
+                         (path, source, sid, "", "", 0, 0))
+        fid = cur.lastrowid
+        db.execute("UPDATE files SET id=? WHERE rowid=?", (fid, fid))
+        pos, project, title = 0, "", ""
+    if source == "claude" and not project:  # fallback: decoded dir name
+        project = os.path.basename(os.path.dirname(path)).replace("-", "/")
+    title = title or titles.get(sid, "")
+    new_title = bool(title)
+    rows = []
+    with open(path, "rb") as f:
+        f.seek(pos)
+        data = f.read()
+    end = data.rfind(b"\n") + 1  # leave a half-written last line for next time
+    for raw in data[:end].splitlines():
+        if source != "subchat" and (b'"user"' not in raw and b'"assistant"' not in raw
+                                    and b'"cwd"' not in raw and b'title"' not in raw and b'session_info' not in raw
+                                    and b'"session"' not in raw):
+            continue
+        if source == "claude" and b'"type":"tool_result"' in raw[:1000]:
+            continue  # tool output only
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        p = parse_line(source, d)
+        if not p:
+            continue
+        who, text, tsr, meta = p
+        if meta.get("cwd"):
+            project = meta["cwd"]
+        if meta.get("title"):
+            title = meta["title"]
+        if not who:
+            continue
+        text = REM.sub("", text).strip()[:CAP]
+        if not text:
+            continue
+        if not title and who == "user":
+            title = " ".join(text.split())[:80]
+        rows.append((fid, ts_of(tsr, int(st.st_mtime)), who, text))
+    for r in rows:
+        cur = db.execute("INSERT INTO msg(fid,ts,who,text) VALUES(?,?,?,?)", r)
+        db.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (cur.lastrowid, r[3]))
+    db.execute("UPDATE files SET size=?,mtime=?,pos=?,project=?,title=? WHERE path=?",
+               (st.st_size, st.st_mtime, pos + end, project, title, path))
+
+
+def load_titles():
+    try:
+        d = json.load(open(CHATS_JSON))
+    except Exception:
+        return {}
+    return {k: v for k, v in (d.get("names") or {}).items() if isinstance(v, str)}
+
+
+def update(db):
+    known = {r[0]: r[1:] for r in db.execute("SELECT path,id,size,mtime,pos,project,title FROM files")}
+    titles = load_titles()
+    seen, todo = set(), []
+    for source, pat in SRC:
+        for path in glob.glob(pat):
+            seen.add(path)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            row = known.get(path)
+            if row and row[1] == st.st_size and row[2] == st.st_mtime:
+                continue
+            todo.append((source, path, st, row))
+    for path, row in known.items():  # file gone: forget it
+        if path not in seen:
+            drop_file_rows(db, row[0])
+            db.execute("DELETE FROM files WHERE path=?", (path,))
+    if len(todo) > 50:
+        print("first index: %d files, wait..." % len(todo), file=sys.stderr)
+    for i, (source, path, st, row) in enumerate(todo):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            index_file(db, source, path, st, row, titles)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        if len(todo) > 50 and i % 200 == 199:
+            print("  %d/%d" % (i + 1, len(todo)), file=sys.stderr)
+
+
+def fts_query(phrase):
+    toks = re.findall(r"\w+", phrase)
+    if not toks:
+        sys.exit("empty query")
+    return " ".join('"%s"*' % t for t in toks)
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+)([smhdw])", s)
+    if not m:
+        sys.exit("--since: like 7d, 12h, 2w")
+    return int(time.time()) - int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m[2]]
+
+
+def search(db, a, hl=("\x1b[1;33m", "\x1b[0m")):
+    sql = ("SELECT m.ts,f.source,f.project,f.title,f.sid,m.who,snippet(fts,0,?,?,'…',24) "
+           "FROM fts JOIN msg m ON m.id=fts.rowid JOIN files f ON f.id=m.fid WHERE fts MATCH ?")
+    args = [hl[0], hl[1], fts_query(a.phrase)]
+    if a.since:
+        sql += " AND m.ts>=?"; args.append(parse_since(a.since))
+    if a.project:
+        sql += " AND f.project LIKE ?"; args.append("%" + a.project + "%")
+    if a.who:
+        sql += " AND m.who=?"; args.append(a.who)
+    sql += " ORDER BY rank LIMIT ?"
+    args.append(a.n)
+    return db.execute(sql, args).fetchall()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="chats-search")
+    ap.add_argument("phrase")
+    ap.add_argument("-n", type=int, default=20)
+    ap.add_argument("--since")
+    ap.add_argument("--project")
+    ap.add_argument("--who", choices=["user", "assistant"])
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    db = connect()
+    update(db)
+    color = sys.stdout.isatty() and not a.json
+    hl = ("\x1b[1;33m", "\x1b[0m") if color else ("«", "»")
+    res = search(db, a, hl)
+    out = []
+    for ts, source, project, title, sid, who, snip in res:
+        hint = "claude --resume " + sid if source == "claude" else (
+            "pi --session " + sid if source == "deepseek" else "~/bin/subchat read <name>  (журнал " + sid + ".jsonl)")
+        out.append(dict(date=datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"), source=source, project=project,
+                        title=title, session=sid, who=who, snippet=" ".join(snip.split()), open=hint))
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return
+    for o in out:
+        print("%s  %-8s %-9s %s" % (o["date"], o["source"], o["who"], o["project"]))
+        print("  %s  [%s]" % (o["title"], o["session"]))
+        print("  " + o["snippet"])
+        print("  -> " + o["open"])
+    if not out:
+        print("ничего не найдено")
+
+
+if __name__ == "__main__":
+    main()

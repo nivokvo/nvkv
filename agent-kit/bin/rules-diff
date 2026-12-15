@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Хук UserPromptSubmit (09.12, из Orca «rules update»): правила поменялись, пока чат жив, — следующим ходом он получает diff строк.
+Следит: ~/.claude/CLAUDE.md, MEMORY.md, CLAUDE.md/AGENTS.md папки чата, у подчата ещё `k2 brief` его класса.
+Первый ход только запоминает. Снимки: ~/.local/state/rules-diff/<session>/. Ошибка = молчим, ход не ломаем."""
+import difflib, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("RULES_DIFF_STATE", HOME / ".local/state/rules-diff"))
+MAX_LINES = 40
+
+
+def sources(cwd):
+    files = [HOME / ".claude/CLAUDE.md", HOME / ".claude/projects" / ("-" + str(HOME).strip("/").replace("/", "-")) / "memory/MEMORY.md"]
+    if cwd and Path(cwd).resolve() != HOME:
+        files += [Path(cwd) / "CLAUDE.md", Path(cwd) / "AGENTS.md"]
+    out = {str(f): (f.read_text(errors="replace") if f.is_file() else "") for f in files}
+    cls = os.environ.get("SUBCHAT_CLS")
+    if cls:
+        try:
+            p = subprocess.run([str(HOME / "bin/k2"), "brief", "--cls", cls, "--model", os.environ.get("SUBCHAT_MODEL") or "sonnet"],
+                               capture_output=True, text=True, timeout=8)
+            out[f"уроки k2 ({cls})"] = p.stdout if p.returncode == 0 else ""
+        except Exception:
+            pass
+    return out
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    sid = data.get("session_id") or os.environ.get("SUBCHAT_ID")
+    if not sid:
+        return
+    snap = STATE / sid
+    snap.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for name, text in sources(data.get("cwd") or os.getcwd()).items():
+        f = snap / hashlib.sha1(name.encode()).hexdigest()[:12]
+        old = f.read_text() if f.exists() else None
+        if old is not None and old != text:
+            d = [l for l in difflib.unified_diff(old.splitlines(), text.splitlines(), lineterm="", n=0)
+                 if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+            if d:
+                more = f"\n… ещё {len(d) - MAX_LINES} строк: смотри файл" if len(d) > MAX_LINES else ""
+                parts.append(f"{name.replace(str(HOME), '~')}:\n" + "\n".join(d[:MAX_LINES]) + more)
+        if old != text:
+            f.write_text(text)
+    if parts:
+        msg = ("[правила обновились] Пока ты работал, поменялись файлы правил. «+» новое, «-» убрано; действует с этого хода:\n\n"
+               + "\n\n".join(parts))
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

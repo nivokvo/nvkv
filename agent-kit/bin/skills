@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""skills [слово]: список скиллов (имя: когда читать) и путь. С аргументом: только совпавшие.
+Свои ~/.claude/skills плюс скиллы включённых плагинов (settings.json enabledPlugins)."""
+import glob, json, os, re, sys
+
+H = os.path.expanduser("~")
+
+
+def front(p):
+    t = open(p, encoding="utf-8", errors="replace").read(6000)
+    m = re.match(r"---\n(.*?)\n---", t, re.S)
+    lines, out, key = (m.group(1) if m else "").split("\n"), {}, None
+    for ln in lines:
+        k = re.match(r"([\w-]+):\s*(.*)$", ln)
+        if k:
+            key, v = k.group(1), k.group(2).strip()
+            out[key] = "" if v in (">", ">-", "|", "|-") else v.strip("'\"")
+        elif key and ln.startswith((" ", "\t")):
+            out[key] = (out[key] + " " + ln.strip()).strip()
+    return out
+
+
+try:
+    on = json.load(open(f"{H}/.claude/settings.json")).get("enabledPlugins") or {}
+except (OSError, ValueError):
+    on = {}
+paths = []
+for plug, yes in on.items():
+    if yes:
+        name, mk = plug.split("@", 1)
+        vers = sorted(glob.glob(f"{H}/.claude/plugins/cache/{mk}/{name}/*"), key=os.path.getmtime)
+        if vers:
+            paths += glob.glob(f"{vers[-1]}/SKILL.md") + glob.glob(f"{vers[-1]}/skills/*/SKILL.md")
+paths += sorted(glob.glob(f"{H}/.claude/skills/*/SKILL.md"))  # свои перекрывают плагины
+found = {}
+for p in paths:
+    f = front(p)
+    found[f.get("name") or os.path.basename(os.path.dirname(p))] = (f.get("description", ""), p)
+q = " ".join(sys.argv[1:]).lower()
+for n, (d, p) in sorted(found.items()):
+    if q and q not in (n + " " + d).lower():
+        continue
+    print(f"{n}: {d[:160]}{'…' if len(d) > 160 else ''}\n  {p.replace(H, '~')}")

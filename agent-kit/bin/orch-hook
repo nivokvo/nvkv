@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""orch-hook prompt|stop: срок «работай N ч/мин» и недопуск раннего Stop.
+Состояние: ~/.local/state/orch/<session_id>/ (ORCH_STATE переопределяет корень).
+Хук не мешает чату: любая ошибка, мусор на входе, чужой вызов = код 0 и пустой вывод.
+Порог лимита: 5h из ORCH_MAX_5H (по умолчанию 99), неделя из ORCH_MAX_WEEK (95).
+Лимиты: JSON из ORCH_BUDGET, иначе ~/bin/ai-budget.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+# Запятая обрывает фразу: «работай, у меня 5 минут» срок не ставит.
+VERB = r"(?<!не )(?<!\w)(?:работай|поработай|занимайся)[^.,\n]{0,40}?"
+UNIT = r"\s*(ч|час(?:а|ов)?|мин(?:ут\w*|ы)?)(?!\w)"
+PHRASE = re.compile(VERB + r"(\d+(?:[.,]\d+)?)" + UNIT, re.I)
+WORDS = {"полчаса": 0.5, "один": 1, "одну": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6,
+         "семь": 7, "восемь": 8, "десять": 10, "пятнадцать": 15, "двадцать": 20, "тридцать": 30, "сорок": 40}
+PHRASE_W = re.compile(VERB + r"(?<!\w)(полчаса(?!\w)|(?:" + "|".join(w for w in WORDS if w != "полчаса") + r")" + UNIT + ")", re.I)
+# Третья остановка без изменения плана отпускает: 1-я запоминает план, 2-я и 3-я видят его же.
+SAME_LIMIT = 2
+BLOCK_LIMIT = 40
+
+
+def root():
+    return os.environ.get("ORCH_STATE") or os.path.expanduser("~/.local/state/orch")
+
+
+def num(name, default):
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def budget():
+    raw = os.environ.get("ORCH_BUDGET")
+    if raw is not None:
+        return json.loads(raw) or {}
+    out = subprocess.run([os.path.expanduser("~/bin/ai-budget")],
+                         capture_output=True, text=True, timeout=5).stdout
+    return json.loads(out) or {}
+
+
+def statuses(plan):
+    """Статусы строк таблицы плана; пусто, если таблицы нет."""
+    rows = []
+    for line in plan.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        st = cells[3].lower()
+        if "статус" in st or not st.strip("-: "):
+            continue  # шапка или разделитель
+        rows.append(st.strip("*`_ ").split()[0] if st.strip("*`_ ") else st)  # «done ✅», «**done**»
+    return rows
+
+
+def release(goal):
+    """Срок снят: хук отпускает и не возвращается."""
+    try:
+        os.rename(goal, goal + ".end")
+    except OSError:
+        pass
+
+
+# «стань оркестратором» в обычном чате: тот же режим, что вкладка «Оркестратор» на доме nvkv.
+# 07.12: голое «режим оркестратора» ловило разговор ПРО оркестратор; нужна просьба (глагол)
+ORCH_ASK = re.compile(r"(?<!не )(?<!\w)(?:стань|будь|побудь|становись|работай как|работай в режиме|включи режим|перейди в режим)\s+(?:\w+\s+){0,2}?оркестратор\w*"
+                      r"|(?<!не )(?<!\w)оркестрируй", re.I)
+ORCH_SHORT = ("Режим: оркестратор nvkv, прочти скиллы solver, subchat и grillme. Составь граф работы в graph.json, "
+              "каждый узел — подчат nvkv (subchat new … --model M --effort E), не субагент Agent.")
+
+
+def orch_prefix():
+    """Приставка вкладки «Оркестратор» из исходников nvkv: один источник правды; нет файла — короткая."""
+    try:
+        main = open(os.path.expanduser("~/Library/Caches/nvkv-dev/main")).read().strip()
+        src = open(os.path.join(os.path.expanduser(main), "src/ui/home.rs"), encoding="utf-8").read()
+        m = re.search(r'const ORCH_PREFIX: &str = "((?:[^"\\]|\\.)*)";', src)
+        return m.group(1).replace('\\"', '"').replace("\\\\", "\\") if m else ORCH_SHORT
+    except OSError:
+        return ORCH_SHORT
+
+
+# короткое «режим оркестратора» само по себе просьба; в длинном тексте это может быть разговор ПРО оркестратор
+ORCH_SHORT_ASK = re.compile(r"(?<!не )(?<!\w)режим\w*\s+(?:\w+\s+){0,1}?оркестратор\w*", re.I)
+QUOTED = re.compile(r"«[^»]{0,200}»|\"[^\"]{0,200}\"|„[^“]{0,200}“")
+
+
+def asks_orch(text):
+    """07.12: цитата («Стань оркестратором» в рассказе) — не просьба; диктовка Handy приходит в <pasted_content> — просьба."""
+    t = QUOTED.sub(" ", re.sub(r"</?pasted_content[^>]*>", " ", text))
+    return bool(ORCH_ASK.search(t) or (len(t.strip()) <= 120 and ORCH_SHORT_ASK.search(t)))
+
+
+def finished(graph):
+    """Все узлы графа сданы или провалены: прошлая оркестрация кончилась."""
+    try:
+        with open(graph) as f:
+            nodes = json.load(f).get("nodes") or []
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(nodes) and all(isinstance(n, dict) and n.get("status") in ("done", "fail") for n in nodes)
+
+
+def empty(graph):
+    """Заготовка хука (nodes пусто): граф ещё не строили."""
+    try:
+        with open(graph) as f:
+            return not (json.load(f).get("nodes") or [])
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def stub(folder):
+    """07.12: nvkv узнаёт оркестратора по graph.json, а свой граф чат пишет через 5–10 минут вопросов и spec:
+    кладём пустой граф сразу, экран переключается на граф с первого ответа. Метку «закрыто» снимаем: просьба = показать граф."""
+    os.makedirs(folder, exist_ok=True)
+    graph = os.path.join(folder, "graph.json")
+    if not os.path.exists(graph):
+        with open(graph, "w") as f:
+            json.dump({"mode": "auto", "nodes": []}, f)
+    try:
+        os.remove(os.path.join(folder, "closed"))
+    except OSError:
+        pass
+
+
+def do_orch(text, folder):
+    """Просьба стать оркестратором: протокол и путь графа, по нему nvkv покажет чат экраном оркестратора.
+    07.12: граф уже есть — кончился: откладываем в archive/ и даём протокол заново; идёт: решает сам чат."""
+    graph = os.path.join(folder, "graph.json")
+    if not asks_orch(text):
+        return
+    if os.path.exists(graph) and not empty(graph):
+        if not finished(graph):
+            stub(folder)
+            print(f"У этого чата уже идёт оркестрация ({graph}). Если Глеб дал новую задачу: ~/bin/orch-shelf new "
+                  "(старая уедет в archive/), потом протокол скилла orch с шага 1 с этим же путём графа. "
+                  "Если это про текущую: продолжай её.")
+            return
+        subprocess.run([os.path.expanduser("~/bin/orch-shelf"), "new", os.path.basename(folder)],
+                       capture_output=True, timeout=10)
+    stub(folder)
+    print(f"{orch_prefix()} Граф: {graph}")
+
+
+SYSTEM_START = ("<", "Another Claude session", "Подчат ", "[от подчата")
+SYSTEM_INSIDE = ("<cross-session-message", "</cross-session-message", "<system-reminder")
+
+
+def do_prompt(d, folder):
+    text = d.get("prompt") or ""
+    # диктовка Глеба приходит как <pasted_content>: это его слова, не системная вставка
+    if (text.lstrip().startswith(SYSTEM_START) and not text.lstrip().startswith("<pasted_content")) or any(x in text for x in SYSTEM_INSIDE):
+        return  # срок ставят только слова Глеба, не отчёт подчата и не системная вставка
+    do_orch(text, folder)
+    m = PHRASE.search(text)
+    if m:
+        sec = float(m.group(1).replace(",", ".")) * (3600 if m.group(2).lower().startswith("ч") else 60)
+    else:
+        m = PHRASE_W.search(text)
+        if not m:
+            return
+        w = m.group(1).lower().split()
+        sec = 1800 if w[0] == "полчаса" else WORDS[w[0]] * (3600 if m.group(2).lower().startswith("ч") else 60)
+    if sec <= 0:
+        return
+    os.makedirs(folder, exist_ok=True)
+    deadline = time.time() + sec
+    with open(os.path.join(folder, "goal.json"), "w") as f:
+        json.dump({"deadline": deadline, "blocks": 0, "same": 0, "hash": ""}, f)
+    print(f"ORCH: срок до {time.strftime('%H:%M', time.localtime(deadline))}. "
+          f"План: {os.path.join(folder, 'plan.md')} (скилл solver).")
+
+
+def do_stop(folder, now):
+    goal = os.path.join(folder, "goal.json")
+    if not os.path.exists(goal):
+        return
+    with open(goal) as f:
+        g = json.load(f)
+    if now > g["deadline"]:
+        return release(goal)
+    plan_path = os.path.join(folder, "plan.md")
+    try:
+        with open(plan_path) as f:
+            plan = f.read()
+    except OSError:
+        plan = ""
+    if "STATUS: done" in plan:
+        return release(goal)
+    rows = statuses(plan)
+    left = [s for s in rows if s not in ("done", "fail")]
+    if rows and not left:
+        return release(goal)
+    if left and all(s.startswith(("ждёт", "ждет")) for s in left):
+        return  # ждём подчатов: их сообщение разбудит чат само; срок живёт, блокируем только не этот Stop
+    h = hashlib.md5(plan.encode()).hexdigest()
+    g["same"] = g["same"] + 1 if h == g["hash"] else 0
+    g["hash"] = h
+    g["blocks"] += 1
+    if g["same"] >= SAME_LIMIT or g["blocks"] > BLOCK_LIMIT:
+        return release(goal)
+    b = budget()
+    if b.get("5h", 0) >= num("ORCH_MAX_5H", 99) or b.get("week", 0) >= num("ORCH_MAX_WEEK", 95):
+        return release(goal)
+    with open(goal, "w") as f:
+        json.dump(g, f)
+    print(json.dumps({"decision": "block", "reason":
+                      f"Срок: осталось {int((g['deadline'] - now) / 60)} мин. "
+                      f"Возьми следующую строку todo из {plan_path}, сделай, обнови строку. "
+                      "Всё сделано: допиши STATUS: done."}, ensure_ascii=False))
+
+
+def main():
+    try:
+        ev = sys.argv[1] if len(sys.argv) > 1 else ""
+        if ev not in ("prompt", "stop"):
+            return
+        d = json.loads(sys.stdin.read() or "{}")
+        sid = str(d.get("session_id") or "")
+        if not sid or "/" in sid or sid in (".", ".."):
+            return
+        folder = os.path.join(root(), sid)
+        if ev == "prompt":
+            do_prompt(d, folder)
+        elif os.path.exists(os.path.join(folder, "goal.json")):
+            do_stop(folder, time.time())
+    except BaseException:
+        return
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)

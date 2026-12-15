@@ -1,0 +1,3 @@
+#!/bin/sh
+# Хук UserPromptSubmit (12.12, строка 22 мемо): напоминание об оценке на каждой задаче. В системном промпте правило есть, но модель его пропускала.
+printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Если задача требует инструментов: первая строка ответа `≈M мин` (сначала `estimate chat N` или `estimate orch N`), в конце факт."}}'

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""estimate [chat|orch] [N] — поправка к оценке времени по прошлым замерам.
+С N (твоя прикидка в минутах): сколько это на деле; запрос запоминается с часами.
+Без N: коэффициент, точность (доля в ±1 мин для chat, ±5 для orch), последние 5 замеров.
+Замер: estimate add chat|orch ОЦЕНКА_МИН ФАКТ_МИН 'что'. Если оценку выдал estimate за последние 3 ч,
+факт берётся по часам от того запроса, а не со слов чата (12.12: чаты завышали факт в 2 раза)."""
+import os, sys, statistics, time
+F = os.environ.get("ESTIMATES", os.path.expanduser("~/.local/state/nvkv/estimates.tsv"))
+ASKS = os.environ.get("ESTIMATE_ASKS", os.path.expanduser("~/.local/state/nvkv/estimate-asks.tsv"))  # время, вид, сырая, выданная
+TOL = {"chat": 1, "orch": 5}
+
+
+def find_ask(kind, shown):
+    """(время запроса, сырая, выданная) для последнего запроса с такой выданной оценкой за 3 ч, иначе None."""
+    try:
+        asks = [l.rstrip("\n").split("\t") for l in open(ASKS)]
+    except OSError:
+        return None
+    now = time.time()
+    for i in range(len(asks) - 1, -1, -1):
+        a = asks[i]  # len 4 = свободный запрос; 5-е поле used = уже сопоставлен (12.12: два add брали один запрос)
+        if len(a) == 4 and a[1] == kind and shown in (float(a[2]), float(a[3])) and -60 <= now - float(a[0]) <= 3 * 3600:  # время запроса округлено вверх до секунды
+            asks[i] = a + ["used"]
+            open(ASKS, "w").write("".join("\t".join(x) + "\n" for x in asks))
+            return float(a[0]), float(a[2]), float(a[3])  # чаты пишут в add то сырую, то выданную — узнаём обе
+    return None
+
+
+def rows(kind):
+    out = []
+    for l in open(F):
+        r = l.rstrip("\n").split("\t")
+        if len(r) >= 5 and r[1] == kind and float(r[2]) > 0:
+            out.append((r, float(r[2]), float(r[3]), float(r[5]) if len(r) > 5 and r[5] else None))
+    # 12.12: один ход пишется дважды — рукой (estimate add, забирает запрос, есть сырая) и авто (main-guard,
+    # запрос уже забран: сырой нет, оценка уже поправленная). Две шкалы в одной медиане — убираем дубль без сырой.
+    tm = lambda r: time.mktime(time.strptime(r[0][0], "%Y-%m-%d %H:%M"))
+    return [x for x in out if x[3] is not None or not any(y is not x and y[3] is not None and abs(tm(x) - tm(y)) <= 180 for y in out)]
+
+
+def main(a):
+    if a[:1] == ["add"]:
+        if len(a) < 5: print("estimate add chat|orch ОЦЕНКА_МИН ФАКТ_МИН 'что'"); sys.exit(2)
+        kind, est, fact, what = a[1], float(a[2]), float(a[3]), " ".join(a[4:])
+        ask, raw, said = find_ask(kind, est), "", ""
+        clock = round((time.time() - ask[0]) / 60, 1) if ask else None
+        if ask and clock > max(3 * fact, fact + 10):  # чужой запрос: по часам в разы дольше, чем сказал чат
+            ask = None
+        if ask:
+            said, fact, raw, est = f"{fact:g}", round((time.time() - ask[0]) / 60, 1), f"{ask[1]:g}", ask[2]
+        open(F, "a").write(f"{time.strftime('%Y-%m-%d %H:%M')}\t{kind}\t{est:g}\t{fact:g}\t{what}\t{raw}\t{said}\n")
+        return
+    kind = a[0] if a and a[0] in ("chat", "orch") else "chat"
+    rs = rows(kind)[-20:]
+    if not rs:
+        print(f"{kind}: замеров нет — оценивай сам и запиши факт: estimate add {kind} N ФАКТ 'что'"); return
+    k = statistics.median(fact / (raw or est) for _, est, fact, raw in rs)  # от сырых прикидок
+    nums = [x for x in a if x.replace('.', '', 1).isdigit()]
+    if nums:
+        n = float(nums[0]); m = max(1, round(n * k))
+        open(ASKS, "a").write(f"{time.time():.0f}\t{kind}\t{n:g}\t{m}\n")
+        print(f"≈{m} мин ({kind}: твои «{n:g}» × {k:.2f} по {len(rs)} замерам)")
+        return
+    ok = sum(abs(fact - est) <= TOL[kind] for _, est, fact, _ in rs)
+    print(f"{kind}: факт = прикидка × {k:.2f} (медиана {len(rs)}); в ±{TOL[kind]} мин: {ok}/{len(rs)}. Последние:")
+    for r, est, fact, _ in rs[-5:]:
+        print(f"  {r[0]}  оценка {est:g} → факт {fact:g} мин  {r[4][:60]}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

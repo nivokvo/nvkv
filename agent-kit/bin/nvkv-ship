@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""nvkv-ship: сборка tty7 -> установка в nvkv.app с откатом -> строка в CHANGELOG.
+
+Без --yes ничего не собирает и не ставит. --dry-run только печатает шаги.
+--rollback возвращает бинарники из .prev.
+
+Переменные для тестов: SHIP_APP, SHIP_REPO, SHIP_CHANGELOG, SHIP_CARGO.
+"""
+import time, argparse, re
+import datetime
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+# Со второго профиля macOS ставим в nvkv.app владельца и берём его Rust (NVKV_OWNER_HOME); в одном профиле это HOME.
+GLEB = Path(os.environ.get("NVKV_OWNER_HOME") or HOME)
+_app = HOME / "Applications/nvkv.app"
+APP = Path(os.environ.get("SHIP_APP") or (_app if _app.exists() or not (GLEB / "Applications/nvkv.app").exists() else GLEB / "Applications/nvkv.app"))
+# 09.12: без SHIP_REPO берём основную копию nvkv-dev (~/Library/Caches/nvkv-dev/main), а не старую в Documents.
+_MAIN = HOME / "Library/Caches/nvkv-dev/main"
+REPO = Path(os.environ.get("SHIP_REPO") or (_MAIN.read_text().strip() if _MAIN.is_file() else HOME / "Documents/Projects/tty7"))
+CHANGELOG = Path(os.environ.get("SHIP_CHANGELOG") or REPO / "CHANGELOG.md")
+MACOS = APP / "Contents/MacOS"
+BINS = ("tty7", "tty7-app")
+GUARD = "Переоткрой вкладки, нажми «Разрешить»"
+
+
+def cargo():
+    if os.environ.get("SHIP_CARGO"):
+        return os.environ["SHIP_CARGO"]
+    found = shutil.which("cargo")
+    if found:
+        return found
+    hits = sorted(glob.glob(str(HOME / ".rustup/toolchains/*/bin/cargo")))
+    if not hits and (GLEB / ".rustup").is_dir():
+        hits = sorted(glob.glob(str(GLEB / ".rustup/toolchains/*/bin/cargo")))
+        os.environ.setdefault("RUSTUP_HOME", str(GLEB / ".rustup"))
+        os.environ.setdefault("CARGO_HOME", str(GLEB / ".cargo"))
+    return hits[-1] if hits else "cargo"
+
+
+def nvkv():
+    return shutil.which("nvkv") or str(HOME / "bin/nvkv")
+
+
+class Run:
+    def __init__(self, dry):
+        self.dry = dry
+
+    def sh(self, argv, check=True, **kw):
+        print("$ " + " ".join(argv), flush=True)
+        if self.dry:
+            return None
+        return subprocess.run(argv, check=check, **kw)
+
+
+def die(msg):
+    print("nvkv-ship: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def panes():
+    """Число открытых панелей; None, если посчитать не удалось."""
+    try:
+        out = subprocess.run([nvkv(), "pane", "ls", "--json"],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode == 0:
+            return len(json.loads(out.stdout).get("panes", []))
+    except Exception:
+        pass
+    return None
+
+
+def foreign():
+    """nvkv.app чужой (ставит агент в приложение Глеба): перезапуск отсюда поднял бы демон и окно у агента,
+    а окно Глеба не погасил бы (12.12). SHIP_FOREIGN=1/0 — для тестов."""
+    f = os.environ.get("SHIP_FOREIGN")
+    if f in ("0", "1"):
+        return f == "1"
+    try:
+        return APP.stat().st_uid != os.getuid()
+    except OSError:
+        return False
+
+
+def restart(r):
+    if foreign():
+        cmd = "nvkv-ship --restart"
+        print("nvkv-ship: приложение не моё — перезапуск делает владелец: " + cmd, flush=True)
+        rep = shutil.which("gleb-report") or str(HOME / "bin/gleb-report")
+        r.sh([rep, "--need", "--cmd", cmd, "--hint", "или Cmd+Q и открыть nvkv; вкладки живы",
+              "Новая сборка nvkv стоит: перезапусти окно"], check=False)
+        return
+    exe = str(MACOS / "tty7-app")  # демон это tty7-app --daemon: он exec-ом переходит на новый образ, панели живы
+    env = dict(os.environ, TTY7_SERVER_EXE=exe)
+    print("$ TTY7_SERVER_EXE=" + exe + " nvkv server restart", flush=True)
+    if not r.dry:
+        subprocess.run([nvkv(), "server", "restart"], env=env, check=False)
+    # только окно (командная строка без аргументов): pkill по одному пути убил бы и демона со всеми панелями
+    # 09.12: -a обязателен. Без него pkill на macOS пропускает своих предков, а ship почти всегда
+    # запускают из вкладки nvkv: окно не закрывалось, open будил старое, Глеб жал Cmd+Q → «Выйти и
+    # остановить» → все чаты умерли. Ждём, пока окно уйдёт, иначе KILL (демон отдельный, панели живы).
+    r.sh(["pkill", "-TERM", "-a", "-f", "^" + exe + "$"], check=False)
+    if not r.dry:
+        for _ in range(50):
+            if subprocess.run(["pgrep", "-a", "-f", "^" + exe + "$"], capture_output=True).returncode != 0:
+                break
+            time.sleep(0.1)
+        else:
+            r.sh(["pkill", "-KILL", "-a", "-f", "^" + exe + "$"], check=False)
+            time.sleep(0.5)
+    r.sh(["open", str(APP)], check=False)
+
+
+def sign_id():
+    """07.12 CLAIMS 3: ad-hoc подпись меняет cdhash на каждой сборке, и TCC сбрасывает nvkv доступ к Documents.
+    Своим сертификатом (даже недоверенным) требование = identifier + лист сертификата: одинаковое у всех сборок."""
+    if os.environ.get("NVKV_SIGN"):
+        return os.environ["NVKV_SIGN"]
+    out = subprocess.run(["security", "find-identity", "-p", "codesigning"], capture_output=True, text=True).stdout
+    m = re.search(r'\) ([0-9A-F]{40}) "nvkv local signing"', out)
+    return m.group(1) if m else "-"
+
+
+SIGN = sign_id()
+
+
+def rollback(r, apply_now=False):
+    prevs = sorted(MACOS.glob("*.prev"))
+    if not prevs:
+        print("nvkv-ship: в " + str(MACOS) + " нет .prev, откатывать нечего", file=sys.stderr)
+        return 1
+    for p in prevs:
+        r.sh(["mv", "-f", str(p), str(p.with_name(p.name[:-5]))])
+    print("возвращено из .prev: " + ", ".join(p.name[:-5] for p in prevs))
+    for p in [*(p.with_name(p.name[:-5]) for p in prevs), APP]:
+        r.sh(["codesign", "--force", "--sign", SIGN, str(p)], check=False)  # подпись bundle была с новыми файлами
+    if apply_now:
+        restart(r)
+        print(GUARD)
+    else:
+        print("чтобы применить: nvkv-ship --rollback --yes (перезапустит демон и приложение)")
+    return 0
+
+
+def changelog_add(note):
+    text = CHANGELOG.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    head = next((i for i, l in enumerate(lines) if l.strip() == "## [Unreleased]"), None)
+    if head is None:
+        raise SystemExit("nvkv-ship: в " + str(CHANGELOG) + " нет раздела ## [Unreleased]")
+    bullet = "- nvkv-ship: " + note + " (" + datetime.date.today().isoformat() + ")"
+    changed = None
+    for i in range(head + 1, len(lines)):
+        if lines[i].startswith("## "):
+            break
+        if lines[i].strip() == "### Changed":
+            changed = i
+            break
+    if changed is None:
+        at = head + 1
+        while at < len(lines) and not lines[at].strip():
+            at += 1
+        lines[at:at] = ["### Changed", "", bullet, ""]
+    else:
+        at = changed + 1
+        while at < len(lines) and not lines[at].strip():
+            at += 1
+        lines[at:at] = [bullet, ""]
+    tmp = CHANGELOG.with_name(CHANGELOG.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, CHANGELOG)
+
+
+def ship(args, r):
+    for need in (MACOS, REPO / "target/release", CHANGELOG):
+        if not need.exists():
+            die("нет " + str(need))
+    if not any(l.strip() == "## [Unreleased]" for l in CHANGELOG.read_text(encoding="utf-8").splitlines()):
+        die("в " + str(CHANGELOG) + " нет раздела ## [Unreleased]")
+    if args.dry_run:
+        print("$ nvkv pane ls --json   # сколько панелей открыто")
+        n = None
+    else:
+        n = panes()
+        print("панелей открыто: " + ("не посчитать" if n is None else str(n)))
+    if not args.yes and not args.dry_run:
+        print("--yes не указан: не собираю и не устанавливаю.")
+        if n:
+            print("после установки эти панели придётся переоткрыть.")
+        return 1
+    if n:
+        print("внимание: открыто панелей " + str(n) + ", после установки вкладки нужно переоткрыть.")
+    note = args.note or "бинарники пересобраны и установлены"
+    c = cargo()
+    # cargo вне PATH не найдёт rustc рядом с собой: добавляем его папку
+    env = dict(os.environ, PATH=os.path.dirname(c) + os.pathsep + os.environ.get("PATH", "")) if os.sep in c else None
+    r.sh([c, "build", "--release", "--offline"], cwd=str(REPO), env=env)
+    for b in BINS:
+        if not r.dry and not (REPO / "target/release" / b).exists():
+            die("сборка не дала " + str(REPO / "target/release" / b))
+    for b in BINS:
+        new = REPO / "target/release" / b
+        r.sh(["cp", "-p", str(new), str(MACOS / (b + ".tmp"))])
+        if not (MACOS / (b + ".orig")).exists():  # .orig = самая первая версия, .prev = предыдущая (для отката)
+            r.sh(["cp", "-p", str(MACOS / b), str(MACOS / (b + ".orig"))])
+        r.sh(["mv", "-f", str(MACOS / b), str(MACOS / (b + ".prev"))])
+        r.sh(["mv", "-f", str(MACOS / (b + ".tmp")), str(MACOS / b)])
+    try:
+        for b in BINS:
+            r.sh(["codesign", "--force", "--sign", SIGN, str(MACOS / b)])
+        r.sh(["codesign", "--force", "--sign", SIGN, str(APP)])
+    except subprocess.CalledProcessError as e:
+        print("nvkv-ship: подпись не прошла (" + str(e) + "), возвращаю .prev", file=sys.stderr)
+        rollback(r)
+        return 1
+    if r.dry:
+        print("# CHANGELOG " + str(CHANGELOG) + ": " + note)
+    else:
+        changelog_add(note)  # до restart: запись не должна зависеть от того, пережила ли панель перезапуск
+    restart(r)
+    print(("будет установлено; " if r.dry else "установлено; ") + GUARD)
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description="собрать tty7 и поставить в nvkv.app с откатом")
+    p.add_argument("--dry-run", action="store_true", help="только напечатать шаги")
+    p.add_argument("--rollback", action="store_true", help="вернуть бинарники из .prev")
+    p.add_argument("--yes", action="store_true", help="действительно установить (без него ничего не ставится)")
+    p.add_argument("--note", help="строка для CHANGELOG")
+    p.add_argument("--restart", action="store_true", help="только перезапустить демон и окно (кнопка в todo после ставки агентом)")
+    args = p.parse_args()
+    r = Run(args.dry_run)
+    if args.restart:
+        restart(r)
+        print(GUARD)
+        return 0
+    if args.rollback:
+        return rollback(r, apply_now=args.yes)
+    return ship(args, r)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

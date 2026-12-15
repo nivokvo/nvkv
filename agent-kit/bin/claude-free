@@ -1,0 +1,17 @@
+#!/bin/bash
+# claude-free: Claude Code в духе Freehand (Microsoft, arXiv 2612.02442): короткий системный промпт без правил,
+# два инструмента (Bash, Read для картинок и PDF), без MCP, скиллов и плагинов-стилей.
+# Контекст правит сама модель: ~/bin/ctx-run поднимает ctx-proxy, файл правок печатает `ctx path`.
+# Счётчик после каждого вызова: free-meter. Слеш-команды (/model, /effort, /context, /compact) работают.
+# Правила поменялись посреди чата: rules-diff на следующем ходу присылает diff.
+# Хуки nvkv (статус «идёт» в окне todo) повторены здесь явно: свои --settings заменяют настройки tty7.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+NVKV_APP="${NVKV_APP:-$HOME/Applications/nvkv.app/Contents/MacOS/tty7-app}"
+export NVKV_APP
+PROMPT="${CLAUDE_FREE_PROMPT:-$HOME/.config/claude-free/prompt.md}"
+exec "$HERE/ctx-run" "${CLAUDE_BIN:-claude}" \
+  --system-prompt-file "$PROMPT" \
+  --tools Bash,Read \
+  --strict-mcp-config \
+  --settings '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"0","CLAUDE_FREE":"1"},"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"$HOME/bin/free-meter","timeout":10}]},{"matcher":"*","hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude tool-complete; true","timeout":5}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$HOME/bin/rules-diff","timeout":15}]},{"hooks":[{"type":"command","command":"$HOME/bin/estimate-nudge","timeout":5}]},{"hooks":[{"type":"command","command":"$HOME/bin/todo-state --hook","timeout":5}]},{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude prompt-submit; true","timeout":5}]}],"SessionStart":[{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude session-start; true","timeout":5}]}],"PermissionRequest":[{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude permission-request; true","timeout":5}]}],"Notification":[{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude notification; true","timeout":5}]}],"Stop":[{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude stop; true","timeout":5}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"[ -n \"$TTY7_PANE$NVKV_AGENT_TTY\" ] && \"${NVKV_APP}\" agent-hook claude session-end; true","timeout":5}]}]}}' \
+  "$@"

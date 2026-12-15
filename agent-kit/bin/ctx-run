@@ -1,0 +1,12 @@
+#!/bin/bash
+# ctx-run КОМАНДА…: поднимает ~/bin/ctx-proxy для этой сессии и запускает команду (claude) через него (08.12, Freehand).
+# Прокси умирает вместе с сессией.
+find "$HOME/.local/state/free-ctx" -name '*.json*' -mtime +7 -delete 2>/dev/null
+pf=$(mktemp "${TMPDIR:-/tmp}/ctx-port.XXXXXX")
+"$(dirname "$0")/ctx-proxy" "$pf" &
+pid=$!
+for _ in $(seq 50); do [ -s "$pf" ] && break; sleep 0.05; done
+port=$(cat "$pf"); rm -f "$pf"
+if [ -z "$port" ]; then echo "ctx-run: ctx-proxy не поднялся" >&2; kill $pid 2>/dev/null; exit 1; fi
+trap 'kill $pid 2>/dev/null' EXIT
+ANTHROPIC_BASE_URL="http://127.0.0.1:$port" "$@"

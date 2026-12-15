@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""todo-step K/N [слово] — шаг долгой работы чата в окне todo у ромашки («идёт»: точки и k/n).
+todo-step done — убрать. Чат узнаётся по TTY7_PANE (панель nvkv); вне nvkv молчит."""
+import json, os, sys, time
+a = sys.argv[1:]
+pane = os.environ.get("TTY7_PANE", "")
+d = os.environ.get("TODO_STEPS_DIR") or os.path.expanduser("~/.config/tty7/todo/steps")
+if not a:
+    print(__doc__); sys.exit(2)
+if not pane.isdigit():
+    print("не в nvkv — шаг не показать"); sys.exit(0)
+f = os.path.join(d, pane + ".json")
+if a[0] == "done":
+    try: os.remove(f)
+    except FileNotFoundError: pass
+    print("убрал"); sys.exit(0)
+try:
+    k, n = (int(x) for x in a[0].split("/"))
+    assert 0 <= k <= n and n > 0
+except Exception:
+    print(__doc__); sys.exit(2)
+os.makedirs(d, exist_ok=True)
+tmp = f + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump({"k": k, "n": n, "word": " ".join(a[1:]).strip(), "t": time.time()}, fh, ensure_ascii=False)
+os.replace(tmp, f)
+print(f"шаг {k}/{n}")

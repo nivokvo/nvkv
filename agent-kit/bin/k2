@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""k2 — журнал исходов Контура 2: start/node/done/fix, уроки, счёт, журнал трения."""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CLASSES = ("code", "text", "research", "web", "ops", "other")
+VERDICTS = ("ok", "unverified", "failed")
+MODES = ("self", "subchat", "graph")
+BRIEF_MAX = 1500
+# маркеры правки Глеба; слева граница слова («простой» не «постой»). Ложный урок хуже пропущенного,
+# но прямые «не то», «постой», «я же просил» ловятся. «я не так понял», «я так себе представлял» — не правка
+MARK = re.compile(
+    r"(?<!\w)(?:(?<!я )не так(?!\w)|не то(?!\w)|я же просил|просил же|заеб(?!ись|ательск)|не нрав|"
+    r"(?<!я )так себе|куда она|(?:по)?стой(?!\w)(?!,? я\b)|ты опять|верни как было)", re.I)
+# слабая пара: «приказ» + «оценка» вместе; по отдельности это обычное задание
+IMP = re.compile(
+    r"(?<!\w)(?:убери(?:те)?|не надо|переделай(?:те)?|не удаля\w*|перепиши(?:те)?)(?!\w)", re.I)
+EVAL = re.compile(r"(?<!\w)(?:опять|снова|слишком)(?!\w)", re.I)
+# секреты и контакты — копия из mine.py
+SECRET = re.compile(
+    r"парол|password|passwd|логин|login|token|токен|ключ|secret|seed|сид-фраз|карт[аыуе]\b|"
+    r"паспорт|cvv|sk-[A-Za-z0-9]|\d{16}|[A-Za-z0-9_-]{32,}", re.I)
+EMAIL = re.compile(r"[^\s@<>()\[\]]+@[^\s@<>()\[\]]+\.[A-Za-z]{2,}")
+PHONE = re.compile(r"\+?\d[\d\s()\-]{7,}\d")
+SKIP_START = ("<", "Подчат ", "Подчат:", "[от подчата", "Another Claude session")
+SKIP_IN = ("<system-reminder", "cross-session-message")
+
+
+class K2Error(Exception):
+    pass
+
+
+def fail(msg):
+    raise K2Error(msg)
+
+
+def parse(argv, spec):
+    """spec: флаг -> True если берёт значение. Возвращает (позиционные, флаги)."""
+    pos, out, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if not a.startswith("--"):
+            pos.append(a)
+            i += 1
+        elif a[2:] not in spec:
+            fail("неизвестный флаг " + a)
+        elif not spec[a[2:]]:
+            out[a[2:]] = True
+            i += 1
+        elif i + 1 >= len(argv):
+            fail("у флага " + a + " нет значения")
+        else:
+            out[a[2:]] = argv[i + 1]
+            i += 2
+    return pos, out
+
+
+def num(s, what="номер"):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        fail("не %s: %r" % (what, s))
+
+
+def spath(name):
+    d = os.environ.get("K2_STATE") or os.path.expanduser("~/.local/state/k2")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, name)
+
+
+def read_jsonl(name):
+    """Битая (оборванная) строка пропускается: один сбой записи не должен класть k2."""
+    out = []
+    try:
+        with open(spath(name), encoding="utf-8", errors="replace") as f:
+            for x in f:
+                try:
+                    v = json.loads(x)
+                except ValueError:
+                    continue
+                if isinstance(v, dict):
+                    out.append(v)
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def read_ledger():
+    return read_jsonl("ledger.jsonl")
+
+
+def append_line(name, rec):
+    """Дозапись строки; если прошлая оборвана без «\\n», новая начинается с новой строки, а не склеивается."""
+    with open(spath(name), "a+b") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        pre = b""
+        if size:
+            f.seek(size - 1)
+            pre = b"" if f.read(1) == b"\n" else b"\n"
+        f.write(pre + (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def append(ev):
+    append_line("ledger.jsonl", ev)
+
+
+def read_friction():
+    return read_jsonl("friction.jsonl")
+
+
+def append_friction(rec):
+    append_line("friction.jsonl", rec)
+
+
+def classes(evs):
+    return {e["id"]: e.get("cls") for e in evs if e["ev"] == "start"}
+
+
+def read_lessons():
+    p = spath("lessons.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        pass
+    # битый файл: следующая запись его затрёт, поэтому копия (имя по mtime, повторно не плодится)
+    try:
+        if os.path.getsize(p):
+            bad = "%s.bad-%d" % (p, int(os.path.getmtime(p)))
+            if not os.path.exists(bad):
+                with open(p, "rb") as src, open(bad, "wb") as dst:
+                    dst.write(src.read())
+    except OSError:
+        pass
+    return []
+
+
+_locked = False
+
+
+@contextlib.contextmanager
+def locked(timeout=5):
+    """Один замок на цикл чтение-правка-запись lessons.json (несколько k2 одновременно).
+    Зависший держатель не вешает остальных: через timeout секунд K2Error."""
+    global _locked
+    if _locked:
+        yield
+        return
+    with open(spath("lessons.lock"), "w") as f:
+        end = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= end:
+                    fail("lessons.lock занят")
+                time.sleep(0.05)
+        _locked = True
+        try:
+            yield
+        finally:
+            _locked = False
+
+
+def write_lessons(items):
+    p = spath("lessons.json")
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, p)
+
+
+def make_lesson(items, cls, text, quote, status, hits=0, model="", src=""):
+    seqf = spath("lessons.seq")
+    try:
+        with open(seqf, encoding="utf-8") as f:
+            seq = int(f.read().strip() or 0)
+    except (FileNotFoundError, ValueError):
+        seq = 0
+    n = max([seq] + [i.get("n", 0) for i in items]) + 1
+    with open(seqf, "w", encoding="utf-8") as f:
+        f.write(str(n))
+    rec = {"n": n, "cls": cls, "text": text, "quote": quote,
+           "status": status, "hits": hits, "ts": int(time.time())}
+    if model:
+        rec["model"] = model
+    if src:
+        rec["src"] = src
+    items.append(rec)
+    write_lessons(items)
+    return n
+
+
+def add_lesson(cls, text, quote, status, hits=0, model="", src=""):
+    return make_lesson(read_lessons(), cls, text, quote, status, hits, model, src)
+
+
+def learn_fail(items, cls, model, note, now):
+    """Провал приёмки -> урок-кандидат пары модель+класс; повтор поднимает до active."""
+    text = clean(note)[:300]
+    if not text or SECRET.search(note):  # секрет в уроки (и в промпты подчатов) не попадает
+        return
+    w = words(text)
+    best, score = None, 0.0
+    for i in items:
+        if i.get("cls") != cls or (i.get("model") or "") != (model or ""):
+            continue
+        s = jacc(w, words(str(i.get("text", ""))))
+        if s > score:
+            best, score = i, s
+    if best is not None and score >= .35:
+        best["hits"] = best.get("hits", 0) + 1
+        if best["hits"] >= 2 and best.get("status") == "candidate":
+            best["status"] = "active"
+        best["last"] = now
+    else:
+        make_lesson(items, cls, text, "", "candidate", hits=1, model=model, src="fail")
+
+
+def retire(items, now):
+    """Выбывание по счётчикам: не помог или устарел; dormant не удаляется."""
+    for i in items:
+        if i.get("status") != "active":
+            continue
+        failed, held = i.get("failed", 0), i.get("held", 0)
+        if failed >= 2 and failed > held:
+            i["status"], i["dormant_why"] = "dormant", "failed"
+        elif i.get("shown", 0) >= 10 and failed == 0 \
+                and now - int(i.get("last", i.get("ts", 0))) >= 30 * 86400:
+            i["status"], i["dormant_why"] = "dormant", "stale"
+
+
+def clean(text):
+    """Почта и телефоны вырезаются так же, как в mine.py."""
+    text = EMAIL.sub("[email]", text)
+
+    def phone(m):
+        s = m.group(0)
+        return "[тел]" if sum(c.isdigit() for c in s) >= 9 else s
+
+    return PHONE.sub(phone, text)
+
+
+def note(text):
+    """Текст осечки в журнал: секрет не пишем, запись остаётся (счёт 3+ работает)."""
+    return "[секрет вырезан]" if SECRET.search(text) else clean(text)[:300]
+
+
+def words(text):
+    return set(re.findall(r"\w+", text.lower()))
+
+
+def jacc(a, b):
+    return len(a & b) / len(a | b) if (a | b) else 0.0
+
+
+def budget():
+    s = os.environ.get("K2_BUDGET")
+    if s is None:
+        try:
+            p = subprocess.run([os.path.expanduser("~/bin/ai-budget")],
+                               capture_output=True, text=True, timeout=10)
+            s = p.stdout.strip() if p.returncode == 0 else None
+        except Exception:
+            s = None
+        if not s:
+            return None
+    try:
+        b = json.loads(s)
+    except Exception:
+        return None
+    return b if isinstance(b, dict) else None
+
+
+def pick_exec(cls, tight, evs):
+    if tight:
+        return "deepseek"
+    cmap = classes(evs)
+    ds = [e for e in evs if e["ev"] == "node" and e.get("model") == "deepseek"
+          and cmap.get(e["id"]) == cls][-10:]
+    if len(ds) >= 5 and sum(1 for e in ds if e.get("ok")) * 2 < len(ds):
+        return "sonnet"
+    return "deepseek"
+
+
+def cmd_start(args):
+    pos, o = parse(args, {"cls": True})
+    if len(pos) != 1:
+        fail('нужно: k2 start "задача" --cls КЛАСС')
+    cls = o.get("cls")
+    if cls not in CLASSES:
+        fail("неизвестный класс: %s (нужен один из: %s)" % (cls, ", ".join(CLASSES)))
+    b = budget()
+    tight = b is None or b.get("5h", 0) > 80 or b.get("week", 0) > 85
+    evs = read_ledger()
+    tid = os.urandom(4).hex()
+    lessons = [i for i in read_lessons()
+               if i.get("status") == "active" and i.get("cls") in (cls, "all")
+               and i.get("src") != "agents"]  # agents идут только в brief --model deepseek
+    lessons.sort(key=lambda i: -i["n"])
+    shown = lessons[:3]
+    append({"ts": int(time.time()), "ev": "start", "id": tid, "task": pos[0], "cls": cls,
+            "lessons": [i["n"] for i in shown]})
+    print(json.dumps({"id": tid, "exec": pick_exec(cls, tight, evs), "tight": tight,
+                      "lessons": [i["text"] for i in shown]}, ensure_ascii=False))
+
+
+def cmd_node(args):
+    pos, o = parse(args, {"model": True, "ok": False, "fail": False,
+                          "skills": True, "secs": True, "note": True})
+    if len(pos) != 2 or "model" not in o:
+        fail("нужно: k2 node ID ИМЯ --model M (--ok|--fail)")
+    if ("ok" in o) == ("fail" in o):
+        fail("нужен ровно один из --ok/--fail")
+    evs = read_ledger()
+    cmap = classes(evs)
+    if pos[0] not in cmap:
+        fail("неизвестный ID: " + pos[0])
+    shown = next((e.get("lessons") for e in evs
+                  if e["ev"] == "start" and e["id"] == pos[0]), None)
+    ev = {"ts": int(time.time()), "ev": "node", "id": pos[0], "name": pos[1],
+          "model": o["model"], "ok": "ok" in o,
+          "skills": [s.strip() for s in o.get("skills", "").split(",") if s.strip()]}
+    if "secs" in o:
+        ev["secs"] = num(o["secs"], "число секунд")
+    if "note" in o:
+        ev["note"] = "[секрет вырезан]" if SECRET.search(o["note"]) else o["note"]
+    append(ev)
+    items, now = read_lessons(), int(time.time())
+
+    def was_shown(i):
+        # start пишет номера показанных уроков; старые события без них — по счётчику shown
+        return i["n"] in shown if shown is not None else i.get("shown", 0) > 0
+
+    if ev["ok"]:
+        for i in items:
+            if i.get("status") == "active" and was_shown(i) \
+                    and i.get("cls") in (cmap[pos[0]], "all") \
+                    and (i.get("model") or "") in ("", ev["model"]):
+                i["held"] = i.get("held", 0) + 1
+    elif "note" in o:
+        learn_fail(items, cmap[pos[0]], ev["model"], o["note"], now)
+        w = words(str(o["note"]))
+        for i in items:
+            if i.get("status") == "active" and was_shown(i) \
+                    and jacc(w, words(str(i.get("text", "")))) >= .35:
+                i["failed"] = i.get("failed", 0) + 1
+                i["last"] = now
+    retire(items, now)
+    write_lessons(items)
+
+
+def cmd_done(args):
+    pos, o = parse(args, {"verdict": True, "mode": True, "note": True})
+    if len(pos) != 1:
+        fail("нужно: k2 done ID --verdict ok|unverified|failed --mode self|subchat|graph")
+    if o.get("verdict") not in VERDICTS:
+        fail("нужен --verdict: " + ", ".join(VERDICTS))
+    if o.get("mode") not in MODES:
+        fail("нужен --mode: " + ", ".join(MODES))
+    if pos[0] not in classes(read_ledger()):
+        fail("неизвестный ID: " + pos[0])
+    ev = {"ts": int(time.time()), "ev": "done", "id": pos[0],
+          "verdict": o["verdict"], "mode": o["mode"]}
+    if "note" in o:
+        ev["note"] = "[секрет вырезан]" if SECRET.search(o["note"]) else o["note"]
+    append(ev)
+
+
+def cmd_fix(args):
+    pos, o = parse(args, {})
+    if len(pos) != 2:
+        fail('нужно: k2 fix ID|last "цитата правки"')
+    tid, quote = pos
+    evs = read_ledger()
+    cmap = classes(evs)
+    if tid == "last":
+        done = [e["id"] for e in evs if e["ev"] == "done"]
+        if not done:
+            fail("нет сданных задач: нечего править")
+        tid = done[-1]
+    elif tid not in cmap:
+        fail("неизвестный ID: " + tid)
+    if SECRET.search(quote):  # секрет не уходит ни в журнал, ни в урок (а значит и в brief подчатов)
+        append({"ts": int(time.time()), "ev": "fix", "id": tid, "quote": "[секрет вырезан]"})
+        print("k2: в цитате похоже на секрет: урок не записан, правка в журнале", file=sys.stderr)
+        return
+    append({"ts": int(time.time()), "ev": "fix", "id": tid, "quote": quote})
+    print(add_lesson(cmap[tid], quote, quote, "candidate"))
+
+
+def cmd_lesson(args):
+    if not args or args[0] not in ("add", "ok", "rm", "edit"):
+        fail("нужно: k2 lesson add|ok|edit|rm")
+    sub, rest = args[0], args[1:]
+    if sub == "edit":
+        pos, o = parse(rest, {"cls": True})
+        if len(pos) != 2:
+            fail('нужно: k2 lesson edit НОМЕР "правило" [--cls КЛАСС]')
+        n = num(pos[0])
+        items = read_lessons()
+        it = next((i for i in items if i["n"] == n), None)
+        if it is None:
+            fail("нет урока " + str(n))
+        if "cls" in o and o["cls"] not in CLASSES + ("all",):
+            fail("неизвестный класс: " + str(o["cls"]))
+        it["text"] = pos[1]
+        if "cls" in o:
+            it["cls"] = o["cls"]
+        write_lessons(items)
+        return
+    if sub == "add":
+        pos, o = parse(rest, {"cls": True, "quote": True, "model": True, "auto": False})
+        if len(pos) != 1 or o.get("cls") not in CLASSES + ("all",):
+            fail('нужно: k2 lesson add --cls КЛАСС "правило"')
+        if o.get("auto") and SECRET.search(pos[0]):
+            fail("в тексте похоже на секрет: не записано")
+        quote = o.get("quote", "")
+        print(add_lesson(o["cls"], pos[0], "" if SECRET.search(quote) else quote, "candidate",
+                         model=o.get("model", "")))
+        return
+    pos, o = parse(rest, {})
+    if len(pos) != 1:
+        fail("нужен номер урока")
+    n = num(pos[0])
+    items = read_lessons()
+    it = next((i for i in items if i["n"] == n), None)
+    if it is None:
+        fail("нет урока " + str(n))
+    if sub == "rm":
+        write_lessons([i for i in items if i["n"] != n])
+        return
+    # лимит 12 на класс раздельно: уроки Глеба и уроки src=agents (для DeepSeek)
+    ag = it.get("src") == "agents"
+    if sum(1 for i in items if i.get("status") == "active" and i.get("cls") == it.get("cls")
+           and (i.get("src") == "agents") == ag and i["n"] != n) >= 12:
+        fail("в классе %s уже 12 активных уроков%s; уберите лишний: k2 lesson rm НОМЕР"
+             % (it.get("cls"), " src=agents" if ag else ""))
+    it["status"] = "active"
+    write_lessons(items)
+
+
+def cmd_lessons(args):
+    pos, o = parse(args, {"cls": True, "all": False})
+    if pos:
+        fail("лишние аргументы: " + " ".join(pos))
+    cls = o.get("cls")
+    if cls is not None and cls not in CLASSES + ("all",):
+        fail("неизвестный класс: " + cls)
+    rows = []
+    for i in read_lessons():
+        st = i.get("status")
+        if (cls and i.get("cls") not in (cls, "all")) or (not o.get("all") and st != "active"):
+            continue
+        line = "%d [%s] %s" % (i["n"], i.get("cls"), i.get("text"))
+        if st == "candidate":
+            line += " (кандидат)"
+        elif st == "dormant":
+            line += (" (не помог: заменить проверкой)" if i.get("dormant_why") == "failed"
+                     else " (устарел или усвоен)")
+        rows.append((i["n"], line))
+    for _, line in sorted(rows):
+        print(line)
+
+
+def cmd_brief(args):
+    pos, o = parse(args, {"cls": True, "model": True})
+    if pos:
+        fail("лишние аргументы: " + " ".join(pos))
+    cls = o.get("cls") or "all"
+    if cls not in CLASSES + ("all",):
+        fail("неизвестный класс: %s (нужен один из: %s, all)" % (cls, ", ".join(CLASSES)))
+    model = o.get("model") or ""
+    all_items = read_lessons()
+    items = [i for i in all_items
+             if i.get("status") == "active" and i.get("cls") in (cls, "all")
+             and (i.get("model") or "") in ("", model)
+             and (i.get("src") != "agents" or model == "deepseek")]
+    if not items:
+        return
+    # сначала уроки Глеба, потом agents; внутри группы прежний порядок
+    items.sort(key=lambda i: (i.get("src") == "agents", 0 if i.get("hits", 0) >= 2 else 1, -i["n"]))
+    head = "## Уроки Глеба"
+    lines, size, nums = [head], len(head.encode()) + 1, []
+    for i in items:
+        if len(nums) >= 8:
+            break
+        left = BRIEF_MAX - size
+        line = "- " + str(i.get("text", "")).replace("\n", " ")
+        while line and len((line + "\n").encode()) > left:
+            line = line[:-1]
+        if len(line) < 8:
+            break
+        lines.append(line)
+        size += len((line + "\n").encode())
+        nums.append(i["n"])
+    if not nums:
+        return
+    print("\n".join(lines))
+    print("уроки: " + " ".join(str(n) for n in nums), file=sys.stderr)
+    for i in all_items:  # write_lessons пишет весь список, а не только показанные
+        if i["n"] in nums:
+            i["shown"] = i.get("shown", 0) + 1
+    write_lessons(all_items)
+
+
+def cmd_hook(args):
+    """UserPromptSubmit: правка Глеба становится уроком-кандидатом. Всегда код 0."""
+    try:
+        hook(args)
+    except Exception:
+        pass
+
+
+def hook(_):
+    try:
+        d = json.loads(sys.stdin.read())
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    p = d.get("prompt")
+    if not isinstance(p, str):
+        return
+    p = p.strip()
+    if not p or len(p) > 600 or "<pasted_content" in p:
+        return
+    if p.startswith(SKIP_START) or any(s in p for s in SKIP_IN):
+        return
+    if SECRET.search(p):
+        return
+    if not (MARK.search(p) or (IMP.search(p) and EVAL.search(p))):
+        return
+    text = clean(p)[:300]
+    with locked(2):  # замок только когда правка найдена; не дождались — молча выходим (cmd_hook глотает)
+        items, w = read_lessons(), words(p)
+        best, score = None, 0.0
+        for i in items:
+            s = jacc(w, words(str(i.get("text", "")) + " " + str(i.get("quote", ""))))
+            if s > score:
+                best, score = i, s
+        if best is not None and score >= 0.35:  # та же правка второй раз
+            best["hits"] = best.get("hits", 0) + 1
+            if best["hits"] >= 2 and best.get("status") == "candidate":
+                best["status"] = "active"
+            write_lessons(items)
+            n = best["n"]
+        else:
+            n = add_lesson("all", text, text, "candidate", hits=1)
+        append({"ts": int(time.time()), "ev": "fix",
+                "id": "chat:" + str(d.get("session_id", ""))[:8], "quote": text})
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": "Глеб сейчас поправил тебя. Записано как урок №%d. Исправь "
+                             "сделанное и одной строкой сформулируй общее правило: "
+                             'k2 lesson edit %d "правило" --cls КЛАСС '
+                             "(code|web|text|research|ops|all)." % (n, n)}}, ensure_ascii=False))
+
+
+def cmd_score(args):
+    pos, o = parse(args, {"json": False})
+    if pos:
+        fail("лишние аргументы: " + " ".join(pos))
+    evs = read_ledger()
+    cmap = classes(evs)
+    done = {e["id"]: e for e in evs if e["ev"] == "done"}
+    fixed = {e["id"] for e in evs if e["ev"] == "fix"}
+    models, skills, modes = {}, {}, {}
+
+    def bump(store, key, ok):
+        r = store.setdefault(key, {"n": 0, "ok": 0})
+        r["n"] += 1
+        r["ok"] += 1 if ok else 0
+
+    for e in evs:
+        if e["ev"] == "node" and cmap.get(e["id"]):
+            cls, ok = cmap[e["id"]], bool(e.get("ok"))
+            bump(models, "%s|%s" % (e.get("model"), cls), ok)
+            for s in e.get("skills") or []:
+                bump(skills, "%s|%s" % (s, cls), ok)
+    for i, d in done.items():
+        bump(modes, "%s|%s" % (d["mode"], cmap.get(i)),
+             d["verdict"] == "ok" and i not in fixed)
+    runs = len(done)
+    clean = sum(1 for i, d in done.items() if d["verdict"] == "ok" and i not in fixed)
+    if o.get("json"):
+        print(json.dumps({"runs": runs, "clean": clean, "models": models,
+                          "skills": skills, "modes": modes}, ensure_ascii=False))
+        return
+    print("итог: %d из %d задач приняты без правок" % (clean, runs))
+    for title, store in (("модели", models), ("скиллы", skills), ("режимы", modes)):
+        print(title + ":")
+        if not store:
+            print("  нет данных")
+        for k in sorted(store):
+            r = store[k]
+            print("  %s  n=%d ok=%d%s" % (k, r["n"], r["ok"],
+                                          "  (мало данных)" if r["n"] < 10 else ""))
+
+
+def cmd_snag(args):
+    pos, o = parse(args, {"sev": True})
+    if len(pos) != 2:
+        fail('нужно: k2 snag ИНСТРУМЕНТ "что случилось" [--sev 1-3]')
+    sev = num(o.get("sev", "1"), "уровень 1-3")
+    if sev not in (1, 2, 3):
+        fail("--sev: 1, 2 или 3")
+    starts = [e["id"] for e in read_ledger() if e["ev"] == "start"]
+    rec = {"ts": int(time.time()), "src": "chat", "tool": pos[0],
+           "note": note(pos[1]), "sev": sev,
+           "task_id": starts[-1] if starts else ""}
+    append_friction(rec)
+    print(json.dumps(rec, ensure_ascii=False))
+
+
+def cmd_snags(args):
+    pos, o = parse(args, {"due": False})
+    if pos:
+        fail("лишние аргументы: " + " ".join(pos))
+    recs = read_friction()
+    if not recs:
+        print("трения нет")
+        return
+    groups = {}
+    for r in recs:
+        groups.setdefault(str(r.get("tool") or "?"), []).append(r)
+    due_any = False
+    for tool in sorted(groups):
+        rs = groups[tool]
+        due = len(rs) >= 3 or any(r.get("sev") == 3 for r in rs)
+        if o.get("due") and not due:
+            continue
+        due_any = due_any or due
+        tasks = sorted({str(r.get("task_id")) for r in rs if r.get("task_id")})
+        print("%s: %d записей%s%s" % (
+            tool, len(rs), "  -> задача (3+ записей или sev=3)" if due else "",
+            ("  задачи: " + ", ".join(tasks)) if tasks else ""))
+        for r in rs[-3:]:
+            ts = int(r.get("ts") or 0)
+            print("  %s sev=%s %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)),
+                                      r.get("sev", 1), str(r.get("note") or "")[:160]))
+    if o.get("due") and not due_any:
+        print("поводов для задачи нет")
+
+
+# свои инструменты Глеба: упавший Bash пишем только по ним, имя инструмента = слово команды
+OWN_TOOLS = ("nvkv", "subchat", "subgraph", "cua-driver", "nvkv-ship", "k2")
+# отказ самой команды (неверный вызов, занятость), а не осечка инструмента
+COMMAND_ERR = re.compile(
+    r"usage:|нет подчата|\bbusy\b|неизвестн\w+ (?:флаг|команд|аргумент)|"
+    r"command not found|no such (?:command|option)", re.I)
+EXIT_ONLY = re.compile(r"^(?:error[: ]+)?exit(?:ed with)?(?: code)?[: ]+-?\d+$", re.I)
+
+
+def own_tool(command):
+    """Имя своего инструмента, если команда начинается им или содержит его отдельным словом."""
+    for tok in re.findall(r"[^\s;&|()<>`'\"]+", command):
+        word = tok.rsplit("/", 1)[-1]
+        if word in OWN_TOOLS:
+            return word
+    return ""
+
+
+def first_line(raw):
+    """Первая содержательная строка ошибки без «Exit code N», до 200 символов."""
+    for line in str(raw or "").splitlines():
+        s = line.strip()
+        if s and not EXIT_ONLY.match(s):
+            return note(s)[:200]
+    return ""
+
+
+def cmd_snag_hook(args):
+    """PostToolUseFailure: осечка cua-driver/nvkv в журнал. Всегда код 0 и молча."""
+    try:
+        snag_hook()
+    except Exception:
+        pass
+
+
+def snag_hook():
+    try:
+        d = json.loads(sys.stdin.read())
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    tool = d.get("tool_name")
+    if not isinstance(tool, str) or not tool:
+        return
+    ti = d.get("tool_input") or {}
+    if tool.lower() == "bash":
+        cmd = ti.get("command") if isinstance(ti, dict) else ti
+        word = own_tool(cmd) if isinstance(cmd, str) else ""
+        text = first_line(d.get("error"))
+        # отказ команды может быть не в первой строке (шум перед «нет подчата»): ищем по всему тексту
+        if not word or not text or COMMAND_ERR.search(str(d.get("error") or "")):
+            return
+        append_friction({"ts": int(time.time()), "src": "hook", "tool": word,
+                         "note": text, "sev": 1, "task_id": ""})
+        return
+    if not (tool.startswith("mcp__cua-driver") or "nvkv" in json.dumps(ti, ensure_ascii=False)):
+        return
+    append_friction({"ts": int(time.time()), "src": "hook", "tool": tool,
+                     "note": note(str(d.get("error") or "")),
+                     "sev": 1, "task_id": ""})
+
+
+COMMANDS = {"start": cmd_start, "node": cmd_node, "done": cmd_done, "fix": cmd_fix,
+            "lesson": cmd_lesson, "lessons": cmd_lessons, "score": cmd_score,
+            "brief": cmd_brief, "hook": cmd_hook, "snag": cmd_snag,
+            "snags": cmd_snags, "snag-hook": cmd_snag_hook}
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+            fail("нет такой команды: k2 " + "|".join(COMMANDS))
+        if sys.argv[1] in ("node", "lesson", "brief", "fix"):
+            with locked():
+                COMMANDS[sys.argv[1]](sys.argv[2:])
+        else:
+            COMMANDS[sys.argv[1]](sys.argv[2:])
+    except K2Error as e:
+        print("k2: " + str(e), file=sys.stderr)
+        sys.exit(1)

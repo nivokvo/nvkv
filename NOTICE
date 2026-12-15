@@ -1,0 +1,23 @@
+nvkv
+Copyright 2026 Gleb Novikov
+
+This product is a derivative work of tty7 (https://github.com/l0ng-ai/tty7),
+Copyright 2026 l0ng-ai, licensed under the Apache License, Version 2.0
+(see LICENSE). tty7 builds on:
+
+  - gpui and gpui-component, from Zed Industries (https://github.com/zed-industries/zed)
+    and the l0ng-ai forks pinned in Cargo.toml;
+  - alacritty_terminal (https://github.com/alacritty/alacritty), Apache-2.0;
+  - russh, portable-pty and the other crates listed in Cargo.lock under their own licenses.
+
+Changes to tty7:
+  Files modified from the upstream tty7 commit carry a comment on their first
+  line that says so. docs/CHANGES-FROM-TTY7.md lists every modified, added and
+  removed path. Files that exist only in nvkv (the new screens, the agent kit,
+  the tests and the docs) are original work.
+
+Bundled fonts (assets/fonts/golos, assets/fonts/onest) are licensed under the
+SIL Open Font License 1.1; their license files sit next to the fonts.
+
+The names tty7 and l0ng-ai belong to their owners and are used here only to
+say where the code came from.

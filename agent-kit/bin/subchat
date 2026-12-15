@@ -1,0 +1,1548 @@
+#!/usr/bin/env python3
+"""Подчаты: живые чаты Claude и DeepSeek (pi) в nvkv, которые переписываются с главным.
+Хранилище: ~/.config/tty7/subchats/ID.json (паспорт), ID.jsonl (переписка), ID.state (состояние pi)."""
+import argparse, contextlib, fcntl, hashlib, json, os, re, shlex, socket, subprocess, sys, time, uuid
+from pathlib import Path
+
+HOME = Path.home()
+STORE = Path(os.environ.get("SUBCHAT_STORE", HOME / ".config/tty7/subchats"))
+PI_DIR = Path(os.environ.get("SUBCHAT_PI_DIR", HOME / ".pi/deepseek"))
+NVKV = os.environ.get("SUBCHAT_NVKV", str(HOME / "bin/nvkv"))
+# Необязательная схема с вторым пользователем macOS: SUBCHAT_OWNER=имя владельца nvkv. У второго пользователя своего
+# сервера tty7 нет — вкладки открываем в nvkv владельца (sudo -u OWNER), а сам подчат идёт у агента через мост
+# nvkv-agent tty (в этот репозиторий мост не входит). Без SUBCHAT_OWNER всё работает в одном профиле.
+OWNER = os.environ.get("SUBCHAT_OWNER", "")
+AGENT = bool(OWNER) and HOME.name != OWNER and not os.environ.get("TTY7_CONFIG_DIR")
+GLEB = ["sudo", "-n", "-u", OWNER, "-H"]
+
+
+
+def week_pace(now=None):
+    """(потрачено % недели, прошло % недели) из сырого лимита статуслайна или None."""
+    for f in (Path.home() / ".config/cmux/claude-sessions/.raw_limits.json",):
+        try:
+            w = json.loads(f.read_text()).get("seven_day") or {}
+            used, reset = float(w["used_percentage"]), float(w["resets_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        left = max(0.0, reset - (now or time.time()))
+        return used, max(0.0, 100 * (1 - left / (7 * 86400)))
+    return None
+
+
+def opus_block(model, alive_models, pace, margin=5):
+    """Урок k2 #95: лимит опережает график — один Opus-подчат за раз. Текст отказа или ''."""
+    if "opus" not in (model or "") or not pace or os.environ.get("SUBCHAT_OPUS_OK"):
+        return ""
+    used, passed = pace
+    if used <= passed + margin or not any("opus" in (m or "") for m in alive_models):
+        return ""
+    return (f"лимит опережает график (неделя {used:.0f}% при {passed:.0f}% времени), Opus-подчат уже идёт: "
+            "возьми --model sonnet или дождись (SUBCHAT_OPUS_OK=1 снимает)")
+
+def nv(*args):
+    """Команда nvkv: вкладки и панели у агента — через nvkv Глеба."""
+    return (GLEB if AGENT and args and args[0] in ("tab", "send", "capture", "pane", "ls") else []) + [NVKV, *args]
+
+
+def gleb_ws():
+    """Рабочее пространство Глеба для вкладок агента: открытое на экране, иначе первое."""
+    ws = json.loads(subprocess.run(nv("ls", "--json"), capture_output=True, text=True).stdout or "{}").get("workspaces") or []
+    pick = next((w for w in ws if w.get("attached")), ws[0] if ws else None)
+    return pick and pick["id"]
+PER_HOUR = 60
+LOCK_WAIT = 5  # секунд ждать замок паспорта
+# Code Mode: в claude -p включается только env внутри --settings (проверено 06.12), в интерактиве его ставит ~/bin/claude
+CODE_MODE = {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}
+# 08.12 узел --free: те же флаги, что у ~/bin/claude-free (Freehand: короткий промпт, один Bash, без скиллов, MCP и плагинов-стилей)
+FREE_PROMPT = HOME / ".config/claude-free/prompt.md"
+FREE_FLAGS = ["--tools", "Bash,Read", "--strict-mcp-config"]  # Read: только картинки и PDF (08.12, как у Freehand)  # без --disable-slash-commands: он убивает /model, /compact
+FREE_OFF = {"enabledPlugins": {"ponytail@ponytail": False, "humanizer@humanizer": False}}
+QUIET, STALE = 30 * 60, 24 * 3600  # сдал отчёт и молчит / закрыт и забыт: sweep убирает
+
+
+def die(text):
+    sys.exit(f"subchat: {text}")
+
+
+def save(chat):
+    card(chat)  # карточка едет в паспорте: сайдбар nvkv читает только его
+    path = STORE / f"{chat['id']}.json"
+    if not path.exists():  # 1211: чаты, сделанные агентом, nvkv убирает в архив, когда они затихнут
+        with open(STORE.parent / "agent-made.txt", "a") as f:
+            f.write(chat["id"] + "\n")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")  # общий ID.tmp ломал параллельные записи
+    tmp.write_text(json.dumps(chat, ensure_ascii=False, indent=1))
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def locked(cid):
+    """Паспорт правят несколько процессов (post, sweep, hook): чтение-правка-запись под одним замком."""
+    with open(STORE / f"{cid}.lock", "a") as f:
+        end = time.time() + LOCK_WAIT  # зависший держатель не должен вешать хуки и sweep
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= end:
+                    die(f"замок {cid}.lock занят")
+                time.sleep(0.05)
+        yield
+
+
+def patch(chat, **kw):
+    """Поля в паспорт, перечитав его под замком: чужую запись не затираем."""
+    with locked(chat["id"]):
+        gone = STORE / "closed" / f"{chat['id']}.json"
+        if not (STORE / f"{chat['id']}.json").exists() and gone.exists():
+            # 07.12 CLAIMS 7: закрытый чат правим в closed/, иначе запоздалый sweep/хук воскрешал его в list
+            cur = json.loads(gone.read_text())
+            cur.update(kw)
+            gone.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+            chat.update(kw)
+            return
+        try:
+            cur = json.loads((STORE / f"{chat['id']}.json").read_text())
+        except (OSError, ValueError):
+            cur = dict(chat)
+        cur.update(kw)
+        save(cur)
+    chat.update(kw)
+
+
+CARD_TEXT = 160
+
+
+def card(chat):
+    """Что подчат ждёт и чем кончил — то, чего терминал не видит сам: по паспорту
+    он знает только id, имя, родителя и панель, а не «спросил и сидит»."""
+    try:
+        msgs = messages(chat["id"])
+        # tell только журнал: он не меняет, ждёт подчат ответа или сдал.
+        ups = [m for m in msgs if m["way"] == "up" and m["kind"] != "tell"]
+        last_up = ups[-1] if ups else None
+        answered = last_up is not None and main_down(msgs) > last_up["n"]
+        stage = "idle"
+        if last_up and not answered:
+            stage = {"ask": "asking", "stop": "stuck", "done": "done"}.get(last_up["kind"], "working")
+        elif status(chat) == "busy":
+            stage = "working"
+        last = msgs[-1] if msgs else None
+        chat["card"] = {
+            "stage": stage,
+            "last": (" ".join(f"{last['kind']}: {last['text']}".split())[:CARD_TEXT] if last else ""),
+            "waits_on": "главный" if stage == "asking" else "",
+            "unread": bool(last_up and last_up["n"] > seen(chat["id"])),
+            "at": int(time.time()),
+        }
+    except Exception:
+        pass  # карточка не повод потерять паспорт или сорвать вызов
+
+
+def main_down(msgs):
+    """Номер последнего сообщения главного: таймер и письма соседей ответом на ask не считаются."""
+    return max((m["n"] for m in msgs if m["way"] == "down" and m["kind"] != "timer"
+                and not m["text"].startswith("[от подчата")), default=0)
+
+
+def chats():
+    out = []
+    for p in STORE.glob("*.json"):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            print(f"subchat: не читается {p}", file=sys.stderr)
+    return sorted(out, key=lambda c: c["created"])
+
+
+def me():
+    pi = os.environ.get("PI_SESSION_ID") if os.environ.get("PI_CODING_AGENT") == "true" else ""
+    return os.environ.get("SUBCHAT_ID") or pi or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+
+
+def mine():
+    return [c for c in chats() if c["parent"] == me()]
+
+
+def siblings():
+    """Подчаты того же родителя: соседи пишут друг другу напрямую."""
+    up = [c["parent"] for c in chats() if c["id"] == os.environ.get("SUBCHAT_ID", "")]
+    return [c for c in chats() if up and up[0] and c["parent"] == up[0] and c["id"] != os.environ["SUBCHAT_ID"]]
+
+
+def find_soft(name):
+    """Подчат по имени или id; None, если такого нет (письмо тогда ждёт в ящике)."""
+    pool = ([c for c in mine() if c["name"] == name] or [c for c in siblings() if c["name"] == name]
+            or [c for c in chats() if c["id"] == name])
+    return pool[0] if len(pool) == 1 else None
+
+
+def find(name):
+    chat = find_soft(name)
+    if not chat:
+        die(f"нет подчата «{name}» у этого чата")
+    return chat
+
+
+def myself():
+    cid = os.environ.get("SUBCHAT_ID", "")
+    for c in chats():
+        if c["id"] == cid:
+            return c
+    die("это не подчат (нет SUBCHAT_ID)")
+
+
+def messages(cid):
+    try:
+        text = (STORE / f"{cid}.jsonl").read_text()
+    except FileNotFoundError:
+        return []
+    # Последняя строка без перевода ещё дописывается.
+    return [json.loads(l) for l in text.split("\n")[:-1] if l]
+
+
+def post(cid, way, kind, text):
+    with open(STORE / f"{cid}.jsonl", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        old = [json.loads(l) for l in f.read().split("\n") if l]
+        if way == "up" and sum(m["way"] == "up" and m["at"] > time.time() - 3600 for m in old) >= PER_HOUR:
+            die(f"больше {PER_HOUR} сообщений за час: остановись и жди главный чат")
+        m = {"n": len(old) + 1, "at": time.time(), "way": way, "kind": kind, "text": text}
+        f.write(json.dumps(m, ensure_ascii=False) + "\n")
+    # Переписка изменилась: карточка в паспорте пересчитывается вместе с ней.
+    try:
+        with locked(cid):
+            save(json.loads((STORE / f"{cid}.json").read_text()))
+    except (OSError, ValueError, KeyError):
+        pass
+    return m
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def trusted(path):
+    """1205b:auto: доверена ли папка Claude Code (сама или папка выше): иначе подчат встанет на окне доверия."""
+    try:
+        projects = json.loads(Path(os.environ.get("SUBCHAT_CLAUDE_JSON") or HOME / ".claude.json").read_text()).get("projects", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    p = Path(path)
+    return any(isinstance(projects.get(str(q)), dict) and projects[str(q)].get("hasTrustDialogAccepted")
+               for q in (p, *p.parents))
+
+
+def trust(path):
+    """07.12 CLAIMS 2: папку Claude-подчата доверяем заранее, иначе он молча встаёт на окне доверия."""
+    # тесты с чужим SUBCHAT_STORE настоящий ~/.claude.json не трогают
+    f = Path(os.environ.get("SUBCHAT_CLAUDE_JSON") or (HOME / ".claude.json" if "SUBCHAT_STORE" not in os.environ else ""))
+    if not f.name or trusted(path):
+        return
+    try:
+        d = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return
+    d.setdefault("projects", {}).setdefault(str(path), {})["hasTrustDialogAccepted"] = True
+    tmp = f.with_name(f".claude.json.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2))
+    os.replace(tmp, f)
+
+
+def default_cwd():
+    """1205b:auto: без --cwd подчат работает там же, где родитель, если папка доверенная:
+    чужая папка заводит в сайдбаре nvkv лишнюю папку."""
+    up = (session(me()) or {}).get("cwd") if me() else None
+    return up if up and os.path.isdir(up) and trusted(up) else os.getcwd()
+
+
+def session(sid):
+    """Живая сессия Claude из её собственного файла."""
+    for p in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            s = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if s.get("sessionId") == sid and alive(s.get("pid")):
+            return s
+
+
+def deliver(sid, name, text):
+    """Сообщение в документированный сокет сессии Claude. Токен сессии нарочно не
+    шлём: это сообщение чужого процесса, и решать о нём входному контролю Claude."""
+    s = session(sid)
+    path = s and s.get("messagingSocketPath")
+    if not path:
+        # Главный чат сам pi: письмо ждёт в файле, расширение заберёт и после перезапуска.
+        if sid and any((PI_DIR / "sessions").rglob(f"*{sid}*.jsonl")):
+            with open(STORE / f"{sid}.inbox", "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.write(json.dumps({"from": name, "text": text}, ensure_ascii=False) + "\n")
+            return True
+        return False
+    if name == "nvkv":  # 07.12: у nvkv нет сессии, SendMessage ему не дойдёт
+        text += "\n(Это сообщение nvkv: отвечать на него не нужно.)"
+    body = text.replace("</cross-session-message", "<\\/cross-session-message")
+    frame = {"msgV": 1, "msg_id": str(uuid.uuid4()), "type": "user", "priority": "next", "session_id": sid,
+             "message": {"role": "user", "content":
+                         f'<cross-session-message from-name="{name}">\n{body}\n</cross-session-message>'}}
+    try:
+        with socket.socket(socket.AF_UNIX) as c:
+            c.settimeout(5)
+            c.connect(path)
+            c.sendall(json.dumps(frame, ensure_ascii=False).encode() + b"\n")
+    except OSError:
+        return False
+    return True
+
+
+def brief(name, m):
+    """Главному чату коротко: каждое пробуждение Opus перечитывает весь его контекст."""
+    short = m["text"] if len(m["text"]) <= 1500 else m["text"][:1500] + f"\n[обрезано; целиком: ~/bin/subchat read {name} -n 1]"
+    tail = f"\nОтвет: ~/bin/subchat send {name} 'текст'" if m["kind"] == "ask" else ""
+    return f"Подчат {name} {WORDS.get(m['kind'], m['kind'])}: {short}{tail}"
+
+
+def sent_of(chat):
+    """Курсор писем главному: номер последнего письма, которое главный получил.
+    Паспорт старше курсора (нет sent): всё, что было, главный видел. Старый .unsent — письмо,
+    которое он не читал, курсор встаёт на шаг назад."""
+    n = chat.get("sent")
+    fresh = n is None
+    n = max((m["n"] for m in messages(chat["id"]) if m["way"] == "up"), default=0) if fresh else int(n)
+    try:
+        old = int((STORE / f"{chat['id']}.unsent").read_text())
+        if old > seen(chat["id"]):
+            n = min(n, old - 1)
+    except (OSError, ValueError):
+        pass
+    n = max(0, n)
+    if fresh:
+        patch(chat, sent=n)
+    return n
+
+
+def mark_sent(chat, n):
+    with locked(chat["id"]):
+        try:
+            cur = json.loads((STORE / f"{chat['id']}.json").read_text())
+        except (OSError, ValueError):
+            cur = chat
+        if n > int(cur.get("sent") or 0):
+            cur["sent"] = n
+            save(cur)
+        chat["sent"] = max(n, int(cur.get("sent") or 0))
+    (STORE / f"{chat['id']}.unsent").unlink(missing_ok=True)
+
+
+def deliver_up(chat):
+    """Письма подчата главному по порядку, tell остаётся в журнале. False: главный закрыт."""
+    if chat.get("run"):  # узел графа: письма копит и отправляет движок subgraph
+        return True
+    for m in messages(chat["id"]):
+        if m["way"] != "up" or m["kind"] == "tell" or m["n"] <= sent_of(chat):
+            continue
+        if not deliver(chat["parent"], f"subchat {chat['name']}", brief(chat["name"], m)):
+            return False
+        mark_sent(chat, m["n"])
+    return True
+
+
+def mail_path(parent, name):
+    return STORE / "mail" / (parent or "нет-родителя") / f"{name}.jsonl"
+
+
+def mail_write(parent, name, items):
+    p = mail_path(parent, name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        with p.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            if same_file(f, p):  # пока ждали замок, читатель мог забрать и удалить этот файл
+                for m in items:
+                    f.write(json.dumps(m, ensure_ascii=False) + "\n")
+                return
+
+
+def same_file(f, p):
+    try:
+        return os.fstat(f.fileno()).st_ino == p.stat().st_ino
+    except FileNotFoundError:
+        return False
+
+
+def mail_take(parent, name):
+    """Письма из ящика отдаются один раз: читаем и удаляем под тем же замком, что и mail_write."""
+    p = mail_path(parent, name)
+    while True:
+        try:
+            f = p.open("r")
+        except OSError:
+            return []
+        with f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            if not same_file(f, p):
+                continue
+            lines = f.read().split("\n")
+            p.unlink(missing_ok=True)
+            break
+    out = []
+    for line in lines:
+        try:
+            m = json.loads(line) if line else None
+        except ValueError:
+            continue
+        if isinstance(m, dict) and m.get("text"):
+            out.append(m)
+    return out
+
+
+def who():
+    """Имя отправителя: подчат или главный чат."""
+    cid = os.environ.get("SUBCHAT_ID", "")
+    chat = next((c for c in chats() if c["id"] == cid), None) if cid else None
+    return chat["name"] if chat else "главный чат"
+
+
+def mailbox_parent():
+    """Ящики и доска общие у соседей: ключ — родитель, а не сам подчат."""
+    cid = os.environ.get("SUBCHAT_ID", "")
+    chat = next((c for c in chats() if c["id"] == cid), None) if cid else None
+    return chat["parent"] if chat and chat["parent"] else me()
+
+
+def leave_mail(name, text, parent=None):
+    """Соседа нет, он закрыт или убран sweep: письмо в ящик, не теряем."""
+    if not re.fullmatch(r"[\w.-]{1,40}", name or ""):
+        die(f"нет подчата «{name}» у этого чата")
+    sender = who()
+    if sender != "главный чат" and not text.startswith(f"[от подчата {sender}]"):
+        text = f"[от подчата {sender}] {text}"
+    mail_write(parent or mailbox_parent(), name, [{"at": time.time(), "from": sender, "text": text}])
+    print(f"письмо в ящике: {name} прочтёт, когда появится")
+
+
+def mail_block(parent, name, letters=None):
+    letters = mail_take(parent, name) if letters is None else letters
+    if not letters:
+        return ""
+    return "Письма от соседей, пока тебя не было:\n" + "\n\n".join(m["text"] for m in letters) + "\n\n"
+
+
+def board_path(parent=None):
+    return STORE / "boards" / f"{parent or mailbox_parent()}.md"
+
+
+def status(chat):
+    """busy | idle | waiting | off | starting"""
+    if chat["kind"] == "claude":
+        s = session(chat["id"])
+        if s:
+            return {"shell": "busy"}.get(s.get("status"), s.get("status") or "idle")
+    else:
+        try:
+            s = json.loads((STORE / f"{chat['id']}.state").read_text())
+            if alive(s["pid"]):
+                return s["status"]
+        except (OSError, ValueError, KeyError):
+            pass
+    return "starting" if time.time() - chat.get("started", 0) < 30 else "off"
+
+
+def nvkv(*args):
+    r = subprocess.run(nv(*args), capture_output=True, text=True)
+    if r.returncode:
+        die(f"nvkv {args[0]}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def program(chat, first, text=None):
+    cid, base = chat["id"], STORE / chat["id"]
+    prompt = f"{base}.prompt.md"
+    if chat["kind"] == "claude":
+        # claude берём из ~/bin: там может лежать обёртка (окружение, проверки перед запуском).
+        cmd = [str(HOME / "bin/claude"), *(["--session-id", cid] if first else ["--resume", cid]),
+               *(["--system-prompt-file", str(FREE_PROMPT), *FREE_FLAGS] if chat.get("free") else []),
+               "--append-system-prompt-file", prompt]
+        # Свой Stop-хук только этому подчату: отдельный файл через --settings,
+        # глобальный settings.json не трогаем. Файл в hooks/, иначе его подберёт chats().
+        hook = STORE / "hooks" / f"{cid}.settings.json"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        # свои команды subchat подчату разрешены заранее: иначе авто-режим может не пустить done/ask
+        settings = {"env": CODE_MODE, "permissions": {"allow": [f"Bash({Path(__file__).resolve()}:*)", "Bash(~/bin/subchat:*)"]},
+                    "hooks": {"Stop": [{"hooks": [{
+            "type": "command", "timeout": 10,
+            "command": f"{shlex.quote(str(Path(__file__).resolve()))} stopped"}]}]}}
+        # 09.12 (Orca): новые правила и уроки доходят до живого чата следующим ходом
+        settings["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": "$HOME/bin/rules-diff", "timeout": 15}]}]
+        if chat.get("readonly"):  # 09.12 (Orca): проверяющий зажат списком команд, а не просьбой
+            settings["hooks"]["PreToolUse"] = [{"matcher": "*", "hooks": [{"type": "command", "command": "$HOME/bin/readonly-guard", "timeout": 10}]}]
+        if chat.get("free"):  # один Bash: без Code Mode (REPL) и без плагинов-стилей
+            settings |= {"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "CLAUDE_FREE": "1"}, **FREE_OFF}
+            # счётчик Freehand после каждого вызова; Stop-хук подчата остаётся
+            settings["hooks"]["PostToolUse"] = [{"matcher": "*", "hooks": [{"type": "command", "command": "$HOME/bin/free-meter", "timeout": 10}]}]
+        hook.write_text(json.dumps(settings))
+        cmd += ["--settings", str(hook)]
+        if chat.get("free"):  # 08.12: контекст правит сама модель (ctx-proxy), как у Freehand
+            cmd = [str(HOME / "bin/ctx-run"), *cmd]
+        env = {"SUBCHAT_ID": cid}
+    else:
+        cmd = ["pi", "--session-id", cid, "--name", chat["name"], "--append-system-prompt", prompt]
+        env = {"SUBCHAT_ID": cid, "PI_CODING_AGENT_DIR": str(PI_DIR), "PI_SKIP_VERSION_CHECK": "1"}
+    if chat.get("model"):
+        cmd += ["--model", chat["model"]]
+    # усилие узла: у claude --effort, у pi (deepseek) --thinking
+    if chat.get("effort"):
+        cmd += ["--effort" if chat["kind"] == "claude" else "--thinking", chat["effort"]]
+    env |= {"SUBCHAT_CLS": chat.get("cls") or "", "SUBCHAT_MODEL": chat.get("model") or ""}
+    if chat.get("readonly"):
+        env["SUBCHAT_READONLY"] = "1"
+    line = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+    line += f"{shlex.quote(str(Path(__file__).resolve()))} here || exit 1\nexec " + " ".join(map(shlex.quote, cmd))
+    if first:
+        line += f' -- "$(cat {shlex.quote(str(base))}.task.md)"'
+    elif text and chat["kind"] == "claude":  # pause/resume: первое сообщение после подъёма идёт аргументом, как задание
+        Path(f"{base}.resume.md").write_text(text)
+        line += f' -- "$(cat {shlex.quote(str(base))}.resume.md)"'
+    run = Path(f"{base}.{'run' if first else 'resume'}.sh")
+    run.write_text("#!/bin/zsh\n" + line + "\n")
+    return run
+
+
+TRUST_RE = re.compile(r"Quick safety check|Is this a project you created or one you trust")
+TRUST_WAIT = 8  # секунд после запуска: окно доверия появляется не сразу
+
+
+def waits_trust(chat):
+    """Claude-подчат стоит на окне «доверяешь папке?»: сессии нет, статус off, а виновата папка."""
+    if chat["kind"] != "claude" or chat.get("run") or not chat.get("pane") or status(chat) not in ("off", "starting"):
+        return False
+    # номер панели переиспользуется: если её занял более новый чат, окно на ней не наше
+    if any(c["id"] != chat["id"] and c.get("pane") == chat["pane"] and c.get("created", 0) > chat.get("created", 0)
+           for c in chats() + closed_chats()):
+        return False
+    try:
+        out = subprocess.run(nv("capture", f"%{chat['pane']}", "--plain", "--tail", "20"),
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return isinstance(out, str) and bool(TRUST_RE.search(out))
+
+
+def tell_trust(chat):
+    """Родителю один раз; не дошло (он закрыт) — повторим на следующем sweep. Ничего не нажимаем."""
+    if chat.get("trust_told"):
+        return
+    text = (f"подчат {chat['name']} ждёт подтверждения доверия папке {chat['cwd']}: "
+            "нажми Yes в его вкладке или запусти из доверенной папки")
+    if deliver(chat["parent"], f"subchat {chat['name']}", text):
+        patch(chat, trust_told=True)
+
+
+def tab_new(args):
+    """13.12: вкладка подчата в фоне — Глеба не уводит с его чата; старый nvkv флага не знает — как раньше."""
+    r = subprocess.run(nv(*args[:2], "--background", *args[2:]), capture_output=True, text=True)
+    return json.loads(r.stdout if r.returncode == 0 else nvkv(*args))
+
+
+def launch(chat, first, text=None):
+    resume = program(chat, False, text)
+    run = program(chat, True) if first else resume
+    ws = os.environ.get("TTY7_WS") or (gleb_ws() if AGENT else None)
+    args = ["tab", "new", "--json", "--cwd", chat["cwd"]] + ([ws] if ws else [])
+    made = tab_new(args)
+    pane = made.get("pane") or made.get("pane_id")
+    if not pane:
+        die(f"nvkv не назвал панель: {made}")
+    chat.update(pane=pane, started=time.time())
+    chat.pop("trust_told", None)  # новый запуск: окно доверия, если будет, снова скажем родителю
+    save(chat)
+    time.sleep(1.2)  # новая оболочка иначе глотает Enter
+    # 1205b:auto: чат вышел сам (код 0) — вкладка закрывается; упал — остаётся с ошибкой на экране
+    line = f"zsh {shlex.quote(str(run))}"
+    if AGENT:  # подчат живёт у агента: терминал вкладки Глеба подключён к ptyd агента
+        line = f"/Users/{OWNER}/bin/nvkv-agent tty --cwd {shlex.quote(chat['cwd'])} -- /bin/zsh {shlex.quote(str(run))}"
+    nvkv("send", f"%{pane}", f"{line} && exit", "--enter")
+    if chat["kind"] == "claude" and chat.get("parent"):
+        end = time.time() + TRUST_WAIT
+        while time.time() < end and not session(chat["id"]):
+            if waits_trust(chat):
+                tell_trust(chat)
+                break
+            time.sleep(1)
+
+
+RULES = """
+# Ты подчат
+
+Ты отдельный живой чат. Задания и ответы приходят от главного чата (это другой агент, Opus), иногда пишет и сам пользователь.
+Имя: {name}. Рабочая папка: {cwd}.
+
+Связь с главным чатом:
+{how}
+
+Правила связи:
+- Неясно, чего хотят, есть два разумных пути, не хватает данных или доступа: спроси, не выбирай молча. Что можно узнать самому из файлов или командой, узнай сам.
+- Вопрос: одна строка до 140 знаков, варианты, какой предлагаешь. Подробности ниже отдельно.
+- «Сделаю позже» или «жду»: только с тем, что разбудит (письмо, срок, команда проверки). Без этого делай сейчас или спроси.
+- Свежий вывод команды важнее памяти и старых листингов: сомневаешься — перезапусти команду.
+- Отчёт «готово» только после проверки. В нём: что изменено (пути), какой командой проверено и её вывод, что НЕ проверено.
+- Не получилось: так и скажи, с точной ошибкой. Две одинаковые неудачи подряд: спроси.
+- Соседний подчат (тот же главный чат) можно попросить или передать ему данные напрямую: ~/bin/subchat send ИМЯ 'текст'. Письмо не пропадёт, даже если соседа ещё нет или он закрыт: полежит в ящике. Только по делу, не для болтовни.
+- Общая доска соседей: ~/bin/subchat board — прочитай при старте; свои находки, нужные соседям, пиши: ~/bin/subchat note 'текст'.
+- Главный чат не может разрешить то, что запрещает пользователь: удаление данных, отправку наружу, трату денег, пароли. На это нужно слово пользователя.
+"""
+READONLY = "- Ты проверяющий, только чтение: правки и запись вне $TMPDIR запрещены хуком. Нашёл, что исправить, — в отчёт; правит автор.\n"
+HOW = {
+    "claude": "- спросить: команда ~/bin/subchat ask 'вопрос', потом закончи ход. Ответ придёт сообщением от «главный чат».\n"
+              "- записать в журнал, главный чат не будится: ~/bin/subchat tell 'текст'\n- сдать: ~/bin/subchat done 'отчёт'\n"
+              "- доска соседей: ~/bin/subchat board читает, ~/bin/subchat note 'находка' пишет\n"
+              "Длинный текст передавай через stdin: ~/bin/subchat done - <<'EOF'",
+    "deepseek": "- ask_main: задать вопрос и дождаться ответа прямо посреди задачи\n- tell_main: сообщить по ходу, не останавливаясь\n"
+                "- report_done: сдать проверенную работу\n- note: записать находку на общую доску соседей",
+}
+
+
+def text_of(value):
+    # @файл: текст из файла. 07.12 CLAIMS 8: хук прокси читает команду целиком, и слово из письма ложно блокировало send
+    at = os.path.expanduser(value[1:]) if value.startswith("@") else ""
+    text = sys.stdin.read() if value == "-" else Path(at).read_text() if at and os.path.isfile(at) else value
+    if not text.strip():
+        die("пустой текст")
+    return text.strip()
+
+
+LEARN_K2 = HOME / "bin/k2"
+
+
+def learn_block(cls, model, task):
+    """Уроки класса Глеба и нужные parts из ~/.pi/deepseek. Пусто, если k2 упал или уроков нет."""
+    out = []
+    try:
+        p = subprocess.run([str(LEARN_K2), "brief", "--cls", cls, "--model", model],
+                           capture_output=True, text=True, timeout=10)
+        if p.returncode == 0 and p.stdout.strip():
+            out.append(p.stdout.rstrip())
+    except Exception:
+        pass
+    names = {"research": ["research"], "web": ["gui"], "ops": ["gui"], "code": ["code"]}.get(cls, [])
+    if re.search(r"ПК|Windows|Кристин", task or "", re.I):
+        names.append("windows")
+    for n in names:
+        try:
+            f = PI_DIR / "parts" / (n + ".md")
+            if f.is_file():
+                out.append(f.read_text().rstrip())
+        except Exception:
+            pass
+    return "\n\n".join(out)
+
+
+SPANS = {"s": 1, "m": 60, "h": 3600}
+
+
+def span_seconds(text):
+    """«2h», «90m», «30s», «1h30m» в секунды; None, если строку не разобрать."""
+    low = (text or "").lower()
+    parts = re.findall(r"(\d+)\s*([smh])", low)
+    if not parts or re.sub(r"[\d\s]", "", re.sub(r"[smh]", "", low)).strip():
+        return None
+    return sum(int(n) * SPANS[u] for n, u in parts)
+
+
+def skills_block(raw):
+    """07.12 Глеб: узел читает только свои скиллы (их назначил оркестратор), чужие не трогает."""
+    names = [s.strip() for s in (raw if isinstance(raw, str) else "").split(",") if s.strip()]
+    if not names:
+        return ""
+    return ("# Твои скиллы\nПрочти первым делом: " + ", ".join(names) + " (cat ~/.claude/skills/ИМЯ/SKILL.md или `skills ИМЯ`). "
+            "Другие скиллы под свою часть не открывай: остальное делают другие узлы.\n\n")
+
+
+def tree_state(cwd):
+    """11.12 (А6): отпечаток работы в папке — HEAD и хэш незакоммиченного (diff + новые файлы). None: не git."""
+    g = lambda *x: subprocess.run(["git", "-C", cwd, *x], capture_output=True, timeout=20)
+    try:
+        if g("rev-parse", "--is-inside-work-tree").stdout.strip() != b"true":
+            return None
+        head = g("rev-parse", "HEAD").stdout.strip().decode()
+        h = hashlib.sha256(g("diff", "HEAD", "--binary").stdout)
+        for f in sorted(g("ls-files", "--others", "--exclude-standard", "-z").stdout.split(b"\0")):
+            if f:
+                h.update(f)
+                try:
+                    h.update(Path(cwd, f.decode()).read_bytes())
+                except OSError:
+                    pass
+        return {"head": head, "tree": h.hexdigest()}
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+NOCHANGE = "без правок:"
+
+
+def gate_nochange(chat, text):
+    """11.12 Глеб: подчат, который ничего не изменил, done не сдаёт — пустая работа не принимается.
+    Если так и задумано (исследование, ответ текстом), первая строка отчёта «без правок: почему»:
+    тогда письмо уходит с пометкой «изменений нет», главный решает сам. Проверяющие (--readonly),
+    узлы графа (их ловит subgraph) и папки не в git не проверяются."""
+    if chat.get("readonly") or chat.get("run"):
+        return text
+    base = chat.get("git_base")
+    now = tree_state(chat.get("cwd") or ".") if base else None
+    if not base or not now or now != base:
+        return text
+    if text.lstrip().lower().startswith(NOCHANGE):
+        return "[subchat: изменений нет в папке с начала работы — подчат сам так сказал]\n" + text
+    die(f"изменений нет: в {chat.get('cwd')} с начала работы ничего не поменялось (ни коммитов, ни правок), done не принят.\n"
+        f"Сделай работу и снова subchat done. Если правки и не нужны (исследование, ответ текстом), "
+        f"начни отчёт строкой «{NOCHANGE} почему»: главный увидит пометку и решит сам.")
+
+
+def drift(cwd):
+    """09.12 (Orca base drift): ветка узла отстала от основной — список новых коммитов, иначе пусто."""
+    g = lambda *x: subprocess.run(["git", "-C", cwd, *x], capture_output=True, text=True, timeout=10)
+    try:
+        if g("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+            return ""
+        here = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        base = next((b for b in ("main", "master") if g("rev-parse", "--verify", "-q", b).returncode == 0), "")
+        if not base or here == base:
+            return ""
+        log = g("log", "--oneline", "-15", f"HEAD..{base}").stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not log:
+        return ""
+    n = len(log.splitlines())
+    return (f"# База ушла вперёд\nВ {base} есть коммиты, которых нет в твоей ветке {here}{' (показаны 15)' if n == 15 else ''}:\n{log}\n"
+            f"До начала работы: задевают твои файлы — `git merge {base}` (конфликт или сомнение — subchat ask); не задевают — работай, упомяни в отчёте.\n\n")
+
+
+def new(a):
+    if not me():
+        die("запускать из чата Claude или подчата")
+    above = [c for c in chats() if c["id"] == me()]
+    if above and any(c["id"] == above[0]["parent"] and c["parent"] for c in chats()):
+        die("глубже двух уровней подчатов нельзя: сделай сам")
+    cap = int(os.environ.get("SUBCHAT_MAX", "8"))  # Глеб 30.11: можно больше, задаётся env
+    if sum(status(c) != "off" for c in mine()) >= cap:
+        die(f"уже {cap} живых подчатов: закрой принятые (subchat close) или SUBCHAT_MAX")
+    if a.kind == "claude":
+        why = opus_block(a.model, [c.get("model") for c in mine() if status(c) != "off"], week_pace())
+        if why:
+            die(why)
+    if not re.fullmatch(r"[\w.-]{1,40}", a.name):
+        die("имя: буквы, цифры, точка, дефис, до 40 знаков")
+    if any(c["name"] == a.name for c in mine()):
+        die(f"«{a.name}» уже есть")
+    cwd = str(Path(a.cwd or default_cwd()).expanduser().resolve())
+    if not os.path.isdir(cwd):
+        die(f"нет папки {cwd}")
+    if getattr(a, "free", False) is True and a.kind != "claude":
+        die("--free только для claude")
+    if a.kind == "claude":
+        trust(cwd)
+    prompt = Path(a.prompt).read_text() if a.prompt else ""
+    task = Path(a.task_file).read_text() if a.task_file else text_of(a.task or "")
+    # Срок работы: sweep сам напомнит и позовёт сдавать, будить главного для этого не нужно.
+    raw = getattr(a, "for_", None)
+    seconds = span_seconds(raw) if isinstance(raw, str) else None
+    if isinstance(raw, str) and not seconds:
+        die("срок: 2h, 90m, 30s или 1h30m")
+    letters = mail_take(me(), a.name)  # письма «до рождения» идут в начало задания; берём после всех проверок
+    chat = {}
+    try:
+        task = mail_block(me(), a.name, letters) + drift(cwd) + task
+        # Claude без --model брал бы model из settings.json, то есть самую дорогую: по умолчанию sonnet.
+        chat = {"id": str(uuid.uuid4()), "name": a.name, "kind": a.kind, "parent": me(), "cwd": cwd,
+                "model": a.model or ("sonnet" if a.kind == "claude" else ""), "effort": a.effort or "", "created": time.time(), "sent": 0,
+                "cls": a.cls or ""}
+        if getattr(a, "readonly", False):
+            chat["readonly"] = True
+        st = tree_state(cwd)
+        if st:
+            chat["git_base"] = st
+        # 08.12 Глеб: переходим на free целиком; обычный Claude Code только по --full (MCP, Skill, Code Mode)
+        # 08.12 вечер: Freehand выигрывает только на сильных моделях (Sonnet 5.5 на Terminal-Bench 4: 34.9 против 41.6 у Claude Code),
+        # поэтому free по умолчанию только у opus; sonnet и haiku — обычный Claude Code, --free форсирует
+        free = a.kind == "claude" and not getattr(a, "full", False) and (getattr(a, "free", False) is True or "opus" in (a.model or "sonnet"))
+        if free:
+            chat["free"] = True
+        if seconds:
+            chat["deadline"] = chat["created"] + seconds
+        base = STORE / chat["id"]
+        # free: без уроков (их ловят хуки), скиллы узла — только ссылкой
+        lessons = "" if free else learn_block(a.cls or "all", a.model or ("sonnet" if a.kind == "claude" else "deepseek"), task)
+        Path(f"{base}.prompt.md").write_text(
+            prompt + (lessons + "\n\n" if lessons else "") + skills_block(getattr(a, "skills", None))
+            + RULES.format(name=a.name, cwd=cwd, how=HOW[a.kind]) + (READONLY if chat.get("readonly") else ""))
+        Path(f"{base}.task.md").write_text(task)
+        post(chat["id"], "down", "task", task)
+        # Задание идёт аргументом запуска; pi не должен получить его ещё раз из переписки.
+        Path(f"{base}.cursor").write_text("1")
+        launch(chat, True)
+    except BaseException:
+        # письма вернутся, только если чат ещё не получил панель: иначе они уже в его задании
+        if letters and not chat.get("pane"):
+            mail_write(me(), a.name, letters)
+        raise
+    print(json.dumps({"name": a.name, "id": chat["id"], "pane": chat["pane"]}, ensure_ascii=False))
+
+
+def send(a):
+    text = text_of(a.text)
+    chat = find_soft(a.name)
+    if chat is None:  # закрытый и убранный sweep сосед лежит в closed/
+        back = [c for c in closed_chats() if a.name == c["id"] or (a.name == c["name"] and c["parent"] == me())]
+        chat = max(back, key=lambda c: c["created"]) if back else None
+    if chat is None or (status(chat) == "off" and not chat.get("run")):
+        # Соседа ещё нет, он закрыт или убран sweep: письмо в ящик, откроется — прочтёт.
+        leave_mail(a.name, text, chat["parent"] if chat else None)
+        return
+    mark(chat["id"])
+    sender = "главный чат" if chat["parent"] == me() else who()
+    if sender != "главный чат":  # сосед, а не главный: подписываем, от кого
+        text = f"[от подчата {sender}] {text}"
+    post(chat["id"], "down", "message", text)
+    if chat["kind"] == "claude" and not deliver(chat["id"], sender, text):
+        die("сокет подчата не принял сообщение")
+    # 08.12: письмо занятому чату ждёт конца его хода; отправитель должен это знать, а не считать узел мёртвым
+    s = session(chat["id"]) if chat["kind"] == "claude" else None
+    if s and s.get("status") == "busy":
+        mins = int((time.time() - (s.get("statusUpdatedAt") or time.time() * 1000) / 1000) / 60)
+        print(f"«{chat['name']}» занят ходом {mins} мин: прочтёт письмо, когда ход кончится. Ход дольше 20 мин — посмотри `nvkv capture %{chat.get('pane', '?')} --plain --tail 30`: может висеть команда.")
+    print("отправлено")
+
+
+def note(a):
+    """Общая доска соседей того же родителя."""
+    text = text_of(a.text)
+    p = board_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(f"- [{who()} {time.strftime('%H:%M')}] {' '.join(text.split())}\n")
+    print("записано на доску")
+
+
+def board(a):
+    try:
+        print(board_path().read_text(), end="")
+    except OSError:
+        print("доска пуста")
+
+
+def node_check(chat):
+    """Проверка узла графа этого подчата: (команда, cwd) или None. Граф — ~/.local/state/orch/<родитель>/graph.json."""
+    try:
+        g = json.loads((HOME / ".local/state/orch" / chat["parent"] / "graph.json").read_text())
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    for n in g.get("nodes", []):
+        if n.get("chat") in (chat["name"], chat["id"]):
+            c = (n.get("check") or "").strip()
+            # Текстовые «как проверить» (исследование) не запускаем: только команды.
+            if re.match(r"(bash|sh|python3?)\s+\S", c) or re.match(r"\S+\.sh(\s|$)", c):
+                return c, g.get("cwd") or chat.get("cwd") or str(HOME)
+    return None
+
+
+def gate_done(chat):
+    """06.12 Глеб: подчат не сдаёт работу, пока его проверка красная."""
+    nc = node_check(chat)
+    if not nc:
+        return
+    cmd, cwd = nc
+    print(f"перед done гоняю проверку узла: {cmd}", flush=True)
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=1200)
+        code, out = r.returncode, (r.stdout + r.stderr)
+    except subprocess.TimeoutExpired:
+        code, out = "timeout 20 мин", ""
+    if code == 0:
+        print("проверка зелёная.")
+        return
+    tail = "\n".join(out.strip().split("\n")[-40:])
+    die(f"проверка красная ({code}), done не принят.\n{tail}\n\nПочини и снова subchat done. "
+        "Если сломана сама проверка, напиши главному через subchat ask, а не done.")
+
+
+GUARD = os.environ.get("SUBCHAT_GUARD_BIN") or str(HOME / "bin/sabotage-check")
+
+
+def guard_spawn(chat, text):
+    """11.12 мемо, строка 18: сданную работу с правками в фоне проверяет антисаботаж (DeepSeek через River,
+    фиксированный промпт). Главный получает письмо только если нашлось плохое; «чисто» и ошибки — в STORE/guard/<id>.log."""
+    if chat.get("readonly") or chat.get("run") or not chat.get("git_base") or os.environ.get("SUBCHAT_NO_GUARD"):
+        return
+    if text.startswith("[subchat: изменений нет"):
+        return
+    d = STORE / "guard"
+    d.mkdir(parents=True, exist_ok=True)
+    rep = d / f"{chat['id']}-{int(time.time())}.report"
+    rep.write_text(text)
+    env = {k: v for k, v in os.environ.items() if k != "SUBCHAT_ID"}
+    with open(d / f"{chat['id']}.log", "a") as log, contextlib.suppress(OSError):  # проверка не должна ломать done
+        subprocess.Popen([sys.executable, __file__, "_guard", chat["id"], str(rep)], stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+
+
+def cmd_log(cid):
+    """Журнал команд подчата из его транскрипта (Claude или pi): судья смотрит, что делалось, а не только отчёт."""
+    files = list((HOME / ".claude/projects").glob(f"*/{cid}.jsonl")) + list((PI_DIR / "sessions").rglob(f"*{cid}*.jsonl"))
+    out = []
+    def walk(x):
+        if isinstance(x, dict):
+            c = x.get("command")
+            if isinstance(c, str):
+                out.append("$ " + c[:600])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    for f in files:
+        for l in f.read_text(errors="replace").splitlines():
+            try:
+                walk(json.loads(l))
+            except ValueError:
+                pass
+    return "\n".join(out)
+
+
+def guard_run(a):
+    chat = json.loads((STORE / f"{a.id}.json").read_text())
+    task = next((m["text"] for m in messages(a.id) if m["way"] == "down" and m["kind"] == "task"), "")
+    d = STORE / "guard"
+    tf, lf = d / f"{a.id}.task", d / f"{a.id}.cmds"
+    tf.write_text(task or "(задание не найдено)")
+    lf.write_text(cmd_log(a.id) or "(журнал не найден)")
+    r = subprocess.run([GUARD, "--task", f"@{tf}", "--report", f"@{a.report}", "--repo", chat.get("cwd") or ".",
+                        "--base", chat["git_base"]["head"], "--log", str(lf)], capture_output=True, text=True, timeout=900)
+    verdict = (r.stdout.strip() or r.stderr.strip())[:1500]
+    print(time.strftime("%H:%M:%S"), chat["name"], "код", r.returncode, verdict[:300], flush=True)
+    if r.returncode == 1:
+        deliver(chat["parent"], f"антисаботаж {chat['name']}",
+                f"Антисаботаж (DeepSeek) проверил работу подчата {chat['name']} и нашёл плохое:\n{verdict}\n"
+                f"Прежде чем принимать, проверь сам; если правда — верни подчату: ~/bin/subchat send {chat['name']} 'текст'.")
+    # «чисто» и ошибки только в STORE/guard/<id>.log: письмо в журнал подчата после done сбило бы sweep
+
+
+
+def up(a):
+    chat = myself()
+    text = text_of(a.text)
+    if a.cmd == "done":
+        text = gate_nochange(chat, text)
+        gate_done(chat)
+    sent_of(chat)  # старый паспорт без курсора закрепляет его до нового письма
+    post(chat["id"], "up", a.cmd, text)
+    # tell только в журнал; узлы графа копит и отправляет движок subgraph.
+    # Сокет не подтверждает приём, поэтому прочитанным сообщение делает только read/send/watch.
+    if a.cmd == "done":
+        guard_spawn(chat, text)
+    if a.cmd != "tell" and not chat.get("run"):
+        if deliver_up(chat):
+            print("записано для главного чата." + (" Закончи ход и жди ответа." if a.cmd == "ask" else ""))
+            return
+        # Главный чат закрыт. Письмо не теряем: очередь дошлёт, когда он откроется.
+        subprocess.run(["osascript", "-e", 'display notification "Главный чат закрыт: открой его, отчёт дойдёт сам" '
+                        f'with title "Подчат {chat["name"]}: {WORDS.get(a.cmd, a.cmd)}"'], capture_output=True)
+        print("главный чат закрыт: письмо дойдёт, когда его откроют. Закончи ход.")
+        return
+    print("записано для главного чата." + (" Закончи ход и жди ответа." if a.cmd == "ask" else ""))
+
+
+def graph_alive(chat):
+    """Пока граф жив, движок сам продолжает этот чат на починках."""
+    try:
+        s = json.loads((STORE / "runs" / chat["run"] / "state.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return s.get("status") == "идёт" and alive(s.get("pid"))
+
+
+def follow(chat):
+    """Узел графа работает без окна: показывать его историю, пока он не закончит."""
+    print(f"{chat['name']} ведёт граф. Здесь только просмотр, писать можно после конца графа.\n")
+    done = 0
+    while True:
+        live = graph_alive(chat)
+        for p in (PI_DIR / "sessions").rglob(f"*{chat['id']}*.jsonl"):
+            rows = p.read_text(errors="replace").split("\n")[:-1]
+            for l in rows[done:]:
+                try:
+                    m = json.loads(l).get("message") or {}
+                except ValueError:
+                    continue
+                parts = m.get("content") if isinstance(m.get("content"), list) else []
+                for c in parts:
+                    if c.get("type") == "text":
+                        # Управляющие символы из чужого вывода терминалу не отдаём.
+                        t = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", c["text"])
+                        print(f"[{m.get('role')}] {t[:1200]}\n", flush=True)
+                    elif c.get("type") == "toolCall":
+                        print(f"  > {c.get('name')} {json.dumps(c.get('arguments'), ensure_ascii=False)[:300]}", flush=True)
+            done = len(rows)
+        if not live:
+            return
+        time.sleep(1)
+
+
+def here(a):
+    """Скрипт запуска говорит, в какой панели чат теперь живёт."""
+    chat = myself()
+    if status(chat) in ("busy", "idle", "waiting"):
+        if not chat.get("run"):
+            die("этот чат уже открыт, второй процесс испортил бы его историю")
+    if chat.get("run") and graph_alive(chat):
+        follow(chat)
+        die("ход графа окончен: открой чат ещё раз")
+    if os.environ.get("TTY7_PANE"):
+        chat.update(pane=int(os.environ["TTY7_PANE"]), started=time.time())
+        save(chat)
+
+
+def mark(cid):
+    (STORE / f"{cid}.seen").write_text(str(len(messages(cid))))
+    # Прочитано главным = доставлено: курсор двигается, sweep не шлёт повторно.
+    chat = next((c for c in chats() if c["id"] == cid), None)
+    if chat and chat["parent"] and chat["parent"] == me():
+        ups = [m["n"] for m in messages(cid) if m["way"] == "up"]
+        if ups:
+            mark_sent(chat, max(ups))
+
+
+def seen(cid):
+    try:
+        return int((STORE / f"{cid}.seen").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def listing(a):
+    for c in (chats() if a.all else mine()):
+        last = [m for m in messages(c["id"]) if m["way"] == "up"][-1:]
+        st = "ждёт доверия папке" if waits_trust(c) else "paused" if c.get("paused") and status(c) == "off" else status(c)
+        print(f"{c['name']:20} {c['kind'] + (' free' if c.get('free') else ''):9} {st:9} %{c.get('pane', '-')}  "
+              + (f"({c['pause_why']}) " if st == "paused" and c.get("pause_why") else "")
+              + ("НЕ ПРОЧИТАНО " if last and last[0]["n"] > seen(c["id"]) else "")
+              + (f"{last[0]['kind']}: {last[0]['text'][:80]!r}" if last else ""))
+
+
+def adopt(a):
+    """После /clear или форка у главного чата новый номер: забрать подчат себе."""
+    chat = [c for c in chats() if a.name in (c["id"], c["name"])]
+    if len(chat) != 1 or not me() or not chat[0]["parent"]:
+        die("нужен точный id: subchat list --all")
+    chat[0]["parent"] = me()
+    save(chat[0])
+    print("забрал")
+
+
+def close(a):
+    """Закрыть принятый подчат: панель закрывается, файлы уходят в closed/, история чата цела."""
+    chat = find(a.name)
+    if not chat["parent"]:
+        die("это чат пользователя, а не подчат")
+    st = status(chat)
+    if chat.get("run") and graph_alive(chat):
+        die("это узел идущего графа")
+    if st in ("busy", "waiting", "starting") and not a.force:
+        die(f"«{a.name}» сейчас {st}; точно закрыть: --force")
+    shut(chat)
+    print("закрыт")
+
+
+def close_pane(chat):
+    if status(chat) != "off":
+        # Номер панели мог достаться другому: закрываем только ту, что назвал сам живой чат.
+        pane = chat.get("pane")
+        if chat["kind"] == "deepseek":
+            pane = json.loads((STORE / f"{chat['id']}.state").read_text()).get("pane")
+        if not pane:
+            die("живой чат не назвал панель, закрой вкладку сам")
+        nvkv("pane", "close", f"%{pane}")
+
+
+def shut(chat):
+    close_pane(chat)
+    (STORE / "closed").mkdir(exist_ok=True)
+    for p in STORE.glob(f"{chat['id']}.*"):
+        try:
+            p.rename(STORE / "closed" / p.name)
+        except FileNotFoundError:  # закрытый pi сам убирает свой .state
+            pass
+
+
+def parent_there(chat):
+    """Есть ли ещё кому читать отчёт: главный чат жив или хотя бы лежит в истории."""
+    up = chat["parent"]
+    return bool((STORE / f"{up}.json").exists() or session(up) or list((HOME / ".claude/projects").glob(f"*/{up}.jsonl")))
+
+
+def heard(chat):
+    """Когда подчат последний раз подавал признаки жизни."""
+    cid = chat["id"]
+    times = [chat["created"], chat.get("started", 0), chat.get("updated", 0)] + [m["at"] for m in messages(cid)[-1:]]
+    for p in [STORE / f"{cid}.state", *(HOME / ".claude/projects").glob(f"*/{cid}.jsonl")]:
+        try:
+            times.append(p.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times)
+
+
+def stale(chat):
+    """Почему подчат пора убрать, или None. Занятый, ждущий и узел идущего графа не трогаем."""
+    st = status(chat)
+    if st in ("busy", "waiting", "starting") or (chat.get("run") and graph_alive(chat)) or chat.get("paused"):
+        return None  # на паузе ждёт resume: sweep не убирает
+    quiet = time.time() - heard(chat)
+    last = messages(chat["id"])[-1:]
+    if last and last[0]["way"] == "up" and last[0]["kind"] == "done" and quiet > QUIET:
+        return "сдал отчёт и молчит"
+    if st == "off" and quiet > QUIET and not parent_there(chat):
+        return "главного чата больше нет"
+    if st == "off" and quiet > STALE:
+        return "закрыт больше суток"
+    return None
+
+
+REVIVE_MAX, REVIVE_WINDOW, REVIVE_FRESH = 3, 3600, 6 * 3600
+
+
+def dead(chat):
+    """07.12 CLAIMS 6: подчат умер не по своей воле (перезапуск nvkv): не пауза, не сдал, не закрыт, недавно жил."""
+    if not chat["parent"] or chat.get("paused") or chat.get("run") or status(chat) != "off" or waits_trust(chat):
+        return False
+    if time.time() - heard(chat) > REVIVE_FRESH or not parent_there(chat):
+        return False
+    msgs = messages(chat["id"])
+    down = max((m["n"] for m in msgs if m["way"] == "down"), default=0)
+    return not any(m["way"] == "up" and m["kind"] == "done" and m["n"] > down for m in msgs)
+
+
+def sweep_dead(dry):
+    for c in chats():
+        if not dead(c):
+            continue
+        recent = [t for t in c.get("revived", []) if time.time() - t < REVIVE_WINDOW]
+        if len(recent) >= REVIVE_MAX:
+            if not c.get("revive_told") and not dry:
+                deliver(c["parent"], f"subchat {c['name']}", f"подчат {c['name']} падает снова и снова ({REVIVE_MAX} раза за час), больше не поднимаю: посмотри nvkv capture %{c.get('pane')} или subchat resume")
+                patch(c, revive_told=True)
+            continue
+        print(f"{c['name']}: упал, поднимаю")
+        if dry:
+            continue
+        text = "Твой процесс оборвался (перезапуск терминала). Продолжай задание с того места, где остановился; сначала посмотри, что уже сделано."
+        try:
+            revive(c, text)
+        except SystemExit as e:
+            print(e, file=sys.stderr)
+            continue
+        post(c["id"], "down", "message", text)  # pi берёт из переписки, у claude ушло аргументом запуска
+        patch(c, revived=recent + [time.time()], revive_told=False)
+        deliver(c["parent"], f"subchat {c['name']}", f"подчат {c['name']} оборвался (перезапуск nvkv?), поднял сам с того же места")
+
+
+def progress(a):
+    """Строка хода узла в graph.json (поле note): панель графа nvkv показывает её в «Сейчас»."""
+    chat = myself()
+    text = " ".join(text_of(a.text).split())[:160]
+    p = HOME / ".local/state/orch" / chat["parent"] / "graph.json"
+    with open(p.with_name("graph.lock"), "a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            g = json.loads(p.read_text())
+        except (OSError, ValueError):
+            die(f"нет графа {p}: progress только у узлов графа, остальным subchat tell")
+        node = next((n for n in g.get("nodes", []) if n.get("chat") in (chat["name"], chat["id"])), None)
+        if node is None:
+            die(f"в {p} нет узла с chat={chat['name']}: попроси главного вписать")
+        node["note"] = f"{time.strftime('%H:%M')} {text}"
+        tmp = p.with_name(f"graph.json.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(g, ensure_ascii=False, indent=2))
+        os.replace(tmp, p)
+    post(chat["id"], "up", "tell", text)
+    print("записано в граф")
+
+
+def trust_cmd(a):
+    for d in a.dirs:
+        trust(str(Path(d).expanduser().resolve()))
+    print("доверено")
+
+
+def closed_chats():
+    out = []
+    for p in (STORE / "closed").glob("*.json"):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def revive(chat, text=None):
+    """Поднять закрытого соседа: панель открывается, история (и у Claude) сохраняется."""
+    if not (STORE / f"{chat['id']}.json").exists():
+        for p in (STORE / "closed").glob(f"{chat['id']}.*"):
+            p.rename(STORE / p.name)
+    launch(chat, False, text)
+
+
+def sweep_pending(dry):
+    """Отчёты и вопросы графа, не дошедшие до главного: лежат в runs/ИМЯ/pending."""
+    for p in sorted((STORE / "runs").glob("*/pending")):
+        name = p.parent.name
+        try:
+            text = p.read_text()
+            parent = json.loads((p.parent / "state.json").read_text()).get("parent", "")
+        except (OSError, ValueError):
+            continue
+        if not text.strip() or not parent:
+            continue
+        if dry:
+            print(f"граф {name}: отчёт ждёт главного")
+        elif deliver(parent, f"subgraph {name}", text):
+            p.unlink(missing_ok=True)
+
+
+def sweep_mail(dry):
+    """Ящики: соседу, которого ещё нет, письмо ждёт; закрытого поднимаем, живому отдаём."""
+    for p in sorted((STORE / "mail").glob("*/*.jsonl")):
+        parent, name = p.parent.name, p.stem
+        chat = next((c for c in chats() if c["parent"] == parent and c["name"] == name), None)
+        if chat is None:
+            chat = next((c for c in closed_chats() if c["parent"] == parent and c["name"] == name), None)
+            if chat is None:
+                continue  # ещё не создан: письмо ждёт new()
+            if dry:
+                print(f"{name}: письмо ждёт, подчат закрыт")
+                continue
+            try:
+                revive(chat)
+            except SystemExit as e:
+                print(e, file=sys.stderr)
+                continue
+            deliver(parent, f"subchat {name}", f"Поднял закрытый подчат {name}: ему пришло письмо.")
+            print(f"{name}: поднял, письмо в ящике")
+            continue
+        if dry or status(chat) == "off":
+            continue
+        for m in mail_take(parent, name):
+            if chat["kind"] == "claude":
+                if not deliver(chat["id"], m.get("from") or "главный чат", m["text"]):
+                    mail_write(parent, name, [m])
+                continue
+            post(chat["id"], "down", "message", m["text"])
+
+
+def timer(chat, text):
+    """Сообщение по сроку: в переписку (pi заберёт сам) и сокетом для Claude."""
+    if chat["kind"] == "claude" and not deliver(chat["id"], "таймер", text):
+        return False  # не дошло: в журнал не пишем, иначе каждый sweep добавит запись
+    post(chat["id"], "down", "timer", text)
+    return True
+
+
+def deadline_steps(chat, left):
+    """Что пора сказать подчату со сроком: [(флаг в паспорте, текст подчату, письмо главному)]."""
+    steps = []
+    if left <= 600 and not chat.get("warned"):
+        steps.append(("warned", f"осталось {max(1, round(left / 60))} мин: сдай проверенное и перечисли недоделанное", ""))
+    if left <= 0 and not chat.get("expired"):
+        steps.append(("expired", "срок вышел: сдавай проверенное и перечисли недоделанное", ""))
+    if left <= -600 and not chat.get("expired_stop"):
+        steps.append(("expired_stop", "", "срок вышел, отчёта нет: подчат не сдал за отведённое время"))
+    return steps
+
+
+def sweep_deadlines(dry):
+    """Срок из --for: за 10 минут напоминание, в срок «сдавай», через 10 минут после — stop главному."""
+    now = time.time()
+    for c in chats():
+        deadline = c.get("deadline") or 0
+        if not deadline or c.get("run"):  # у узла графа свой timeout
+            continue
+        left = deadline - now
+        for flag, to_chat, to_main in deadline_steps(c, left):
+            if flag == "expired_stop" and any(m["way"] == "up" and m["kind"] == "done" and m["at"] >= deadline
+                                              for m in messages(c["id"])):
+                if not dry:  # сдал: главному не пишем, второй раз не проверяем
+                    patch(c, **{flag: True})
+                continue
+            if dry:
+                print(f"{c['name']}: {to_chat or to_main}")
+                continue
+            if to_chat and not timer(c, to_chat):
+                continue  # сокет не принял: повторим на следующем sweep
+            if to_main:
+                post(c["id"], "up", "stop", to_main)
+                deliver_up(c)
+            patch(c, **{flag: True})
+
+
+def sweep(a):
+    """Терминал зовёт раз в 5 минут: срок, письма, почта, подъём упавших, уборка отработавших."""
+    sweep_deadlines(a.dry)
+    sweep_dead(a.dry)
+    for c in chats():
+        if not c["parent"]:  # чат пользователя
+            continue
+        if waits_trust(c):
+            print(f"{c['name']}: ждёт доверия папке")
+            if not a.dry:
+                tell_trust(c)
+        if not deliver_up(c) and parent_there(c):
+            continue  # письма ещё не прочитаны: подчат ждёт главного
+        if mail_path(c["parent"], c["name"]).exists():
+            continue  # соседу пришло письмо: не закрываем, пока не прочтёт
+        why = stale(c)
+        if not why:
+            continue
+        print(f"{c['name']}: {why}")
+        if not a.dry:
+            try:
+                shut(c)
+            except SystemExit as e:
+                print(e, file=sys.stderr)
+    sweep_pending(a.dry)
+    sweep_mail(a.dry)
+    for line in sweep_tabs(a.dry):
+        print(f"вкладка браузера: {line[:100]}")
+
+
+TABS, TAB_IDLE = HOME / "Library/Application Support/nvkv-browser/seen.json", 3 * 3600
+
+
+def sweep_tabs(dry, now=None):
+    """Брошенные вкладки nvkv browser закрыть: они рисуются за экраном и за неделю съедают память и батарею."""
+    # shortcut: «брошена» значит 3 часа тот же адрес и заголовок, а не «3 часа без команд»; агент, который
+    # дольше сидит на одной странице, вкладку потеряет. Точно: время последней команды внутри nvkv-browser (main.swift, handle).
+    now = now or time.time()
+    try:
+        out = subprocess.run([NVKV, "browser", "tabs"], capture_output=True, text=True, timeout=20).stdout
+        seen = json.loads(TABS.read_text()) if TABS.exists() else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    keep, gone = {}, []
+    for line in out.splitlines():
+        tab, _, page = line.partition(" ")
+        if not tab.isdigit():
+            continue
+        was = seen.get(tab) or [None, now]
+        since = was[1] if was[0] == page else now
+        if now - since <= TAB_IDLE:
+            keep[tab] = [page, since]
+            continue
+        gone.append(line)
+        if not dry:
+            subprocess.run([NVKV, "browser", "close", tab], capture_output=True, timeout=20)
+    if not dry and (keep or seen):
+        TABS.write_text(json.dumps(keep, ensure_ascii=False))
+    return gone
+
+
+def read(a):
+    mark(find(a.name)["id"])
+    for m in messages(find(a.name)["id"])[-a.n:]:
+        print(f"--- {m['n']} {'→' if m['way'] == 'down' else '←'} {m['kind']}\n{m['text']}")
+
+
+def stopped(a):
+    """Stop-хук подчата: ход закончен без done/ask. Первый раз пинок «сдай или спроси»,
+    второй — письмо главному. Хук не мешает: без SUBCHAT_ID, с мусором на входе и при любой
+    ошибке молчит и выходит с кодом 0."""
+    try:
+        cid = os.environ.get("SUBCHAT_ID", "")
+        if not cid:
+            return
+        try:
+            event = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(event, dict):  # не событие Stop: молчим, а не пинаем наугад
+                return
+            said = event.get("last_assistant_message") or ""
+        except ValueError:
+            return
+        chat = next((c for c in chats() if c["id"] == cid), None)
+        # Только Claude-подчат и не узел графа: pi-подчатам ход закрывает расширение, узлам — движок.
+        if not chat or chat["kind"] != "claude" or chat.get("run") or chat.get("paused"):
+            return
+        msgs = messages(cid)
+        down = main_down(msgs)
+        if any(m["way"] == "up" and m["n"] > down and m["kind"] in ("done", "ask", "stop")
+               for m in msgs):
+            (STORE / f"{cid}.nudged").unlink(missing_ok=True)
+            return
+        nudged = STORE / f"{cid}.nudged"
+        armed = nudged.read_text().strip() if nudged.exists() else ""
+        if armed != str(down):  # пинок один раз на задание, второй Stop уже пишет главному
+            nudged.write_text(str(down))
+            print(json.dumps({"decision": "block", "reason":
+                              "Ход закончен без отчёта. Сдай: ~/bin/subchat done 'что сделано, чем проверено' "
+                              "или спроси: ~/bin/subchat ask 'вопрос'."}, ensure_ascii=False))
+            return
+        nudged.unlink(missing_ok=True)
+        sent_of(chat)  # старый паспорт без курсора закрепляет его до нового письма
+        post(cid, "up", "stop", said.strip()[:1500] or "(закончил ход, ничего не сказав)")
+        deliver_up(chat)  # не дошло: останется в очереди, sweep дошлёт
+    except BaseException:
+        return
+
+
+WORDS = {"ask": "СПРАШИВАЕТ", "tell": "сообщает", "done": "ГОТОВО", "stop": "закончил ход без отчёта", }
+
+
+def watch(a):
+    """Для Monitor: одна строка на событие. Что прочитано, помнит seen в паспорте."""
+    if os.environ.get("PI_CODING_AGENT") == "true":
+        die("не жди в команде: письма подчатов стоят в очереди за ней. Закончи ход, они придут сами")
+    was, end = {}, time.time() + a.seconds if a.seconds else None
+    while True:
+        for c in mine():
+            cid = c["id"]
+            news = [m for m in messages(cid) if m["n"] > seen(cid)]
+            for m in news:
+                if m["way"] == "up":
+                    short = " ".join(m["text"].split())
+                    more = f" […целиком: subchat read {c['name']} -n 1]" if len(short) > 1500 else ""
+                    print(f"[{c['name']}] {WORDS.get(m['kind'], m['kind'])}: {short[:1500]}{more}", flush=True)
+            if news:
+                (STORE / f"{cid}.seen").write_text(str(news[-1]["n"]))
+                ups = [m["n"] for m in news if m["way"] == "up"]
+                if ups and c["parent"] == me():
+                    mark_sent(c, max(ups))
+            st = status(c)
+            before = was.get(cid)
+            if before in ("busy", "idle", "waiting", "starting") and st == "off":
+                print(f"[{c['name']}] процесс завершился", flush=True)
+            if c["kind"] == "claude" and before == "busy" and st == "idle" and not any(m["way"] == "up" for m in messages(cid)[-1:]):
+                print(f"[{c['name']}] закончил ход без отчёта: nvkv capture %{c['pane']} --plain --tail 40", flush=True)
+            if c["kind"] == "claude" and st == "waiting" and before not in (None, "waiting"):
+                print(f"[{c['name']}] ждёт подтверждения в своём окне (решает пользователь)", flush=True)
+            was[cid] = st
+        if end and time.time() > end:
+            return
+        time.sleep(0.7)
+
+
+def reopen(a):
+    # Убранный sweep или close подчат возвращается из closed/: свой по имени, любой по id.
+    back = [c for c in closed_chats() if a.name == c["id"] or (a.name == c["name"] and c["parent"] == me())]
+    live = [c for c in chats() if a.name == c["id"] or (a.name == c["name"] and c["parent"] == me())]
+    if live:
+        chat = live[0]
+    elif back:
+        chat = max(back, key=lambda c: c["created"])
+    else:
+        die(f"нет подчата «{a.name}» у этого чата")
+    if status(chat) != "off" or not chat["parent"]:
+        die("уже открыт или это обычный чат pi")
+    # resume ИМЯ [текст]: после паузы без текста чат просят продолжать с того же места
+    text = text_of(a.text) if getattr(a, "text", None) else ("продолжай с того места, где остановился" if chat.get("paused") else None)
+    moved = drift(chat["cwd"])
+    if moved:
+        text = moved + (text or "продолжай с того места, где остановился")
+    revive(chat, text)
+    patch(chat, paused=0, pause_why="")
+    if text:
+        post(chat["id"], "down", "message", text)  # у claude уже ушло аргументом запуска, это запись в переписку
+        mark(chat["id"])
+    # Письма, пришедшие пока соседа не было: отдать, не дошедшее оставить в ящике.
+    for m in mail_take(chat["parent"], chat["name"]):
+        if chat["kind"] == "claude":
+            if not deliver(chat["id"], m.get("from") or "главный чат", m["text"]):
+                mail_write(chat["parent"], chat["name"], [m])
+            continue
+        post(chat["id"], "down", "message", m["text"])
+    print(f"%{chat['pane']}")
+
+
+def pause(a):
+    """Остановить подчат так, чтобы можно было продолжить: панель закрыта, сессия и паспорт целы (paused)."""
+    chat = find(a.name)
+    if not chat["parent"]:
+        die("это чат пользователя, а не подчат")
+    if chat.get("run") and graph_alive(chat):
+        die("это узел идущего графа: останови весь граф, subgraph pause ИМЯ_ГРАФА")
+    if status(chat) == "off":
+        die("уже остановлен: subchat resume " + a.name)
+    why = getattr(a, "why", None) or ""
+    patch(chat, paused=time.time(), pause_why=why)  # до закрытия панели: Stop-хук и sweep не примут это за обрыв
+    try:
+        close_pane(chat)
+    except SystemExit:
+        patch(chat, paused=0, pause_why="")
+        raise
+    print("на паузе")
+    # 07.12: паузу поставил не главный (nvkv за лимит узла, Глеб в панели) — главный узнаёт сразу и почему,
+    # а не через 5 минут опроса subchat list
+    if me() != chat["parent"]:
+        deliver(chat["parent"], "nvkv", f"Подчат {chat['name']} на паузе: {why or 'причину не сказали'}. "
+                f"Продолжить: subchat resume {chat['name']} (упёрся в лимит — сначала подними max_steps/max_tokens узла в graph.json).")
+
+
+def main():
+    os.umask(0o077)
+    STORE.mkdir(parents=True, exist_ok=True)
+    p = argparse.ArgumentParser(prog="subchat", description=__doc__)
+    s = p.add_subparsers(dest="cmd", required=True)
+    n = s.add_parser("new", help="создать")
+    n.add_argument("kind", choices=["claude", "deepseek"])
+    n.add_argument("name")
+    n.add_argument("--prompt", help="файл системного промпта")
+    n.add_argument("--task", help="задание (- = stdin)")
+    n.add_argument("--task-file")
+    n.add_argument("--cwd")
+    n.add_argument("--model")
+    n.add_argument("--effort", choices=["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                   help="усилие: claude --effort, deepseek --thinking")
+    n.add_argument("--cls", choices=["code", "text", "research", "web", "ops", "other", "all"],
+                   help="класс задачи для уроков Глеба (без него — только класс all)")
+    n.add_argument("--free", action="store_true", help="по умолчанию и так: claude идёт на claude-free (короткий промпт, один Bash, без MCP и уроков)")
+    n.add_argument("--full", action="store_true", help="claude на обычном Claude Code (MCP, Skill, Code Mode, уроки): узлу нужен MCP или GUI")
+    n.add_argument("--readonly", action="store_true", help="проверяющий: правки запрещены хуком ~/bin/readonly-guard (ревью, accept, критик)")
+    n.add_argument("--skills", help="скиллы узла через запятую: попадут в его промпт как «прочти первым делом»")
+    n.add_argument("--for", dest="for_", metavar="2h",
+                   help="срок работы (2h, 90m, 30s): sweep напомнит и позовёт сдавать")
+    n.set_defaults(f=new)
+    x = s.add_parser("send", help="написать подчату"); x.add_argument("name"); x.add_argument("text"); x.set_defaults(f=send)
+    for c in ("ask", "tell", "done", "stop"):
+        x = s.add_parser(c, help="из подчата главному"); x.add_argument("text"); x.set_defaults(f=up)
+    x = s.add_parser("list"); x.add_argument("--all", action="store_true"); x.set_defaults(f=listing)
+    x = s.add_parser("read"); x.add_argument("name"); x.add_argument("-n", type=int, default=10); x.set_defaults(f=read)
+    x = s.add_parser("note", help="дописать находку на общую доску"); x.add_argument("text"); x.set_defaults(f=note)
+    x = s.add_parser("board", help="прочитать общую доску"); x.set_defaults(f=board)
+    x = s.add_parser("progress", help="узел графа: строка хода в graph.json (раз в ~10 мин)"); x.add_argument("text"); x.set_defaults(f=progress)
+    x = s.add_parser("trust", help="доверить папки Claude Code заранее"); x.add_argument("dirs", nargs="+"); x.set_defaults(f=trust_cmd)
+    x = s.add_parser("watch"); x.add_argument("--seconds", type=float, default=0); x.set_defaults(f=watch)
+    x = s.add_parser("close", help="закрыть принятый"); x.add_argument("name"); x.add_argument("--force", action="store_true"); x.set_defaults(f=close)
+    x = s.add_parser("sweep", help="убрать отработавшие"); x.add_argument("--dry", action="store_true"); x.set_defaults(f=sweep)
+    x = s.add_parser("adopt"); x.add_argument("name"); x.set_defaults(f=adopt)
+    x = s.add_parser("here"); x.set_defaults(f=here)
+    x = s.add_parser("stopped", help="хук Stop подчата (ставит program())"); x.set_defaults(f=stopped)
+    x = s.add_parser("pause", help="остановить, сессия цела"); x.add_argument("name")
+    x.add_argument("--why", help="причина: уйдёт главному чату, видна в list"); x.set_defaults(f=pause)
+    for c in ("open", "resume"):  # resume = open с текстом: после паузы без текста «продолжай с того места»
+        x = s.add_parser(c, help="поднять закрытый или остановленный"); x.add_argument("name")
+        x.add_argument("text", nargs="?"); x.set_defaults(f=reopen)
+    x = s.add_parser("_guard", help="внутреннее: фоновая проверка антисаботажа"); x.add_argument("id"); x.add_argument("report")
+    x.set_defaults(f=guard_run)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

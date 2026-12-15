@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""harness-stats [--all]: узлы графов на claude-free против обычного Claude Code (08.12, опыт Freehand).
+Ничего не пишет: берёт узлы из graph.json (и archive/), подчат узла из ~/.config/tty7/subchats, токены из его transcript.
+≈$ — по ценам API за 1M токенов (вход/выход): opus 5/25, sonnet 3/15, haiku 1/5; кэш: чтение 0.1, запись 1.25 цены входа.
+"""
+import glob, json, os, statistics, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+ORCH = Path(os.environ.get("ORCH_STATE") or HOME / ".local/state/orch")
+STORE = Path(os.environ.get("SUBCHAT_STORE") or HOME / ".config/tty7/subchats")
+PROJ = Path(os.environ.get("CLAUDE_PROJECTS") or HOME / ".claude/projects")
+PRICE = {"opus": (5, 25), "sonnet": (3, 15), "haiku": (1, 5)}
+
+
+def load(p):
+    try:
+        return json.loads(Path(p).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def usage(sid):
+    """Токены и время работы по transcript: одно сообщение API пишется несколькими строками — считаем по message.id."""
+    seen, tok, ts = {}, {"in": 0, "cw": 0, "cr": 0, "out": 0}, []
+    for p in PROJ.glob(f"*/{sid}.jsonl"):
+        for line in p.open(encoding="utf-8", errors="replace"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("timestamp"):
+                ts.append(d["timestamp"])
+            m = d.get("message") or {}
+            if d.get("type") == "assistant" and m.get("usage"):
+                seen[m.get("id") or len(seen)] = m["usage"]
+    for u in seen.values():
+        tok["in"] += u.get("input_tokens") or 0
+        tok["cw"] += u.get("cache_creation_input_tokens") or 0
+        tok["cr"] += u.get("cache_read_input_tokens") or 0
+        tok["out"] += u.get("output_tokens") or 0
+    span = 0.0
+    if len(ts) > 1:
+        f = lambda s: time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+        span = f(max(ts)) - f(min(ts))
+    return tok, span
+
+
+def dollars(model, t):
+    i, o = next((v for k, v in PRICE.items() if k in (model or "")), (0, 0))
+    return (t["in"] * i + t["cw"] * i * 1.25 + t["cr"] * i * 0.1 + t["out"] * o) / 1e6
+
+
+def rows():
+    chats = [c for c in (load(p) for p in [*STORE.glob("*.json"), *(STORE / "closed").glob("*.json")]) if isinstance(c, dict)]
+    out = []
+    for g in [*ORCH.glob("*/graph.json"), *ORCH.glob("*/archive/*/graph.json")]:
+        graph = load(g)
+        if not isinstance(graph, dict):
+            continue
+        sid = (g.parent if g.parent.parent == ORCH else g.parent.parent.parent).name
+        for n in graph.get("nodes") or []:
+            if not isinstance(n, dict) or not n.get("chat"):
+                continue
+            c = max((c for c in chats if c.get("parent") == sid and n["chat"] in (c.get("name"), c.get("id"))),
+                    key=lambda c: c.get("created", 0), default=None)
+            if not c or c.get("kind") != "claude":
+                continue  # DeepSeek не сравниваем: опыт про Claude Code
+            tok, span = usage(c["id"])
+            model = c.get("model") or n.get("model") or ""
+            out.append({"graph": sid[:8], "node": n.get("id"), "kind": n.get("kind") or "?", "model": model,
+                        "effort": c.get("effort") or n.get("effort") or "", "free": bool(c.get("free")),
+                        "status": n.get("status"), "returns": int(n.get("returns") or 0), "min": span / 60, "usd": dollars(model, tok), "out": tok["out"],
+                        "date": time.strftime("%d.%m", time.localtime(c.get("created", 0)))})
+    return out
+
+
+def med(xs):
+    return statistics.median(xs) if xs else 0
+
+
+def main():
+    rs = rows()
+    if not rs:
+        print("узлов Claude в графах пока нет")
+        return
+    print(f"{'вид узла':12} {'модель':8} {'среда':7} {'узлов':>5} {'done':>5} {'fail':>5} {'возвр.':>6} {'мин (мед.)':>10} {'≈$ (мед.)':>9} {'≈$ всего':>9}")
+    keys = sorted({(r["kind"], r["model"], r["free"]) for r in rs})
+    for kind, model, free in keys:
+        g = [r for r in rs if (r["kind"], r["model"], r["free"]) == (kind, model, free)]
+        print(f"{kind:12} {model:8} {'free' if free else 'обычн.':7} {len(g):>5} {sum(r['status'] == 'done' for r in g):>5} "
+              f"{sum(r['status'] == 'fail' for r in g):>5} {sum(r['returns'] for r in g):>6} {med([r['min'] for r in g]):>10.1f} {med([r['usd'] for r in g]):>9.2f} {sum(r['usd'] for r in g):>9.2f}")
+    if "--all" in sys.argv:
+        print()
+        for r in sorted(rs, key=lambda r: (r["graph"], r["node"] or "")):
+            print(f"{r['date']} {r['graph']} {r['node']:18} {r['kind']:10} {r['model']}/{r['effort'] or '-':7} "
+                  f"{'free' if r['free'] else 'обычн.':7} {r['status'] or '-':8} {r['min']:6.1f} мин  ≈${r['usd']:.2f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""orch-preflight GRAPH.json [--path P]... [--ping 'команда']...
+Одна проверка до раздачи узлов (07.12 CLAIMS, «Почему медленно» п.2): то, на чём прошлый граф
+потерял 30 минут и 5 ходов Глеба. Код 0 — можно раздавать, 1 — есть красные строки.
+  - доступ к папкам: cwd графа, --path, ~/Documents (TCC у nvkv сбрасывается после сборки);
+  - доверие Claude Code к папкам Claude-узлов: ставит само (subchat trust);
+  - check-скрипты: есть, bash -n проходит, внутри нет вызова claude (подчатам он запрещён);
+  - модели узлов: DeepSeek отвечает (pi -p), лимит Claude (ai-budget) не у потолка;
+  - --ping: любые свои проверки (ключ ElevenLabs, квота Gemini…), последняя строка вывода в отчёт."""
+import argparse, json, os, re, subprocess, sys
+from pathlib import Path
+
+H = Path.home()
+bad = 0
+
+
+def say(ok, what, why=""):
+    global bad
+    bad += not ok
+    print(("ок   " if ok else "НЕТ  ") + what + (f": {why}" if why else ""))
+
+
+def run(cmd, t=60, env=None, cwd=None):
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=t,
+                           env={**os.environ, **(env or {})}, cwd=cwd)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("graph")
+    p.add_argument("--path", action="append", default=[])
+    p.add_argument("--ping", action="append", default=[])
+    a = p.parse_args()
+    gp = Path(a.graph).expanduser()
+    g = json.loads(gp.read_text())
+    nodes = g.get("nodes", [])
+    cwd = g.get("cwd") or os.getcwd()
+    for d in [cwd, str(H / "Documents"), *a.path]:
+        d = os.path.expanduser(d)
+        try:
+            os.listdir(d)
+            say(True, f"читается {d}")
+        except PermissionError:
+            say(False, f"читается {d}", "нет доступа (TCC). Глебу: Системные настройки > Конфиденциальность > Файлы и папки > nvkv > Документы")
+        except OSError as e:
+            say(False, f"читается {d}", e.strerror)
+    # Claude-узлы: доверие к cwd графа и к его worktree-папкам (git worktree add ../<папка>-wt-<id>)
+    if any(n.get("model") in ("opus", "sonnet", "haiku", "auto", "") for n in nodes):
+        dirs = [cwd] + [str(x) for x in Path(cwd).parent.glob(Path(cwd).name + "-wt-*") if x.is_dir()]
+        code, out = run([str(H / "bin/subchat"), "trust", *dirs])
+        say(code == 0, "доверие Claude к " + ", ".join(dirs), out if code else "")
+    for n in nodes:
+        c = (n.get("check") or "").strip()
+        m = re.search(r"(\S+\.sh)\b", c)
+        if not m:
+            continue
+        f = Path(os.path.expanduser(m.group(1)))
+        f = f if f.is_absolute() else (gp.parent / f if (gp.parent / f).exists() else Path(cwd) / f)
+        if not f.exists():
+            say(False, f"check узла {n.get('id')}", f"нет файла {f}")
+            continue
+        code, out = run(["bash", "-n", str(f)])
+        say(code == 0, f"check узла {n.get('id')} синтаксис", out[-200:] if code else "")
+        if re.search(r"(^|[\s;&|(/])claude(\s|$)", f.read_text(), re.M):
+            say(False, f"check узла {n.get('id')}", "зовёт claude, а подчатам это запрещено: судья в check — DeepSeek или скрипт, Claude-судья только у оркестратора на qa")
+    models = {n.get("model") for n in nodes}
+    if "deepseek" in models:
+        code, out = run(["pi", "-p", "--no-session", "Ответь одним словом: ok"], 90,
+                        {"PI_CODING_AGENT_DIR": str(H / ".pi/deepseek"), "PI_SKIP_VERSION_CHECK": "1"}, cwd=str(H))
+        say(code == 0 and "ok" in out.lower(), "DeepSeek отвечает", out[-200:] if code or "ok" not in out.lower() else "")
+    if models & {"opus", "sonnet", "haiku", "auto"}:
+        code, out = run([str(H / "bin/ai-budget")], 30)
+        try:
+            b = json.loads(out.splitlines()[-1])
+            say(b["5h"] < 85 and b["week"] < 90, f"лимит Claude: 5 ч {b['5h']}%, неделя {b['week']}%",
+                "" if b["5h"] < 85 and b["week"] < 90 else "почти у потолка: часть узлов на deepseek или подожди сброса")
+        except (ValueError, KeyError, IndexError):
+            say(False, "лимит Claude", out[-200:] or "ai-budget молчит")
+    for cmd in a.ping:
+        code, out = run(cmd, 60, cwd=cwd)
+        say(code == 0, f"ping {cmd}", (out.splitlines() or [""])[-1][:200])
+    print("можно раздавать" if not bad else f"красных строк: {bad}, сначала их")
+    sys.exit(1 if bad else 0)
+
+
+main()

@@ -1,0 +1,4 @@
+#!/bin/zsh
+# pi = DeepSeek с правилами из ~/.pi/deepseek. Старый профиль: PI_CODING_AGENT_DIR=~/.pi/agent pi
+export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/deepseek}" PI_SKIP_VERSION_CHECK=1
+exec /opt/homebrew/bin/pi "$@"

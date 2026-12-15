@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""PostToolUse-хук claude-free (08.12, как у Freehand): после каждого вызова инструмента модель видит свой счётчик:
+ход, размер контекста, токены (с кэшем), ≈$ по ценам API, минуты. Читает transcript_path по приращению.
+Любая ошибка: молча код 0."""
+import json, os, sys, time
+
+# $ за 1M вход/выход, доля чтения кэша; запись 5m 1.25, 1h 2.0. Первое совпадение по имени модели.
+# 15.12: Opus/Sonnet 5.5 — $4/$20 и $2/$10, чтение 0.05x (platform.claude.com/docs/en/about-claude/pricing)
+PRICE = {"opus-5-5": (4, 20, 0.05), "sonnet-5-5": (2, 10, 0.05), "opus": (5, 25, 0.1), "sonnet": (3, 15, 0.1), "haiku": (1, 5, 0.1)}
+STATE = os.path.expanduser("~/.local/state/free-meter")
+
+
+CTX_ROOT = os.environ.get("FREE_CTX_ROOT") or os.path.expanduser("~/.local/state/free-ctx")
+KEEP = 12  # последние сообщения (≈4 хода) не трогаем
+
+
+def blocks(m):
+    c = m.get("content")
+    return [{"type": "text", "text": c}] if isinstance(c, str) else (c or [])
+
+
+def tok(m):  # как в ~/bin/ctx
+    """11.12: картинка ≈1600 токенов, её base64 не считаем (раньше одна картинка выходила в ≈146k)."""
+    n = 0
+    for b in blocks(m):
+        if b.get("type") == "image":
+            n += 1600
+            continue
+        if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+            for x in b["content"]:
+                if isinstance(x, dict) and x.get("type") == "image":
+                    n += 1600
+                else:
+                    n += len(json.dumps(x, ensure_ascii=False)) // 3
+            n += 20
+            continue
+        n += len(json.dumps(b, ensure_ascii=False)) // 3
+    return n
+
+
+NOT_GLEB_CTX = ("<cross-session-message", "<local-command", "<command-", "<system-reminder>", "[Request interrupted",
+            "Caveat:", "<bash-", "[выжимка", "This session is being continued")
+
+
+def gleb_last(msgs, n=1):
+    """n-е с конца. 11.12: индекс последнего настоящего сообщения Глеба (текущая задача) или -1. В выжимку его не прятать:
+    11.12 подсказка счётчика предложила ctx sum 2-149, куда попала текущая задача Глеба (сообщение 127)."""
+    found = -1
+    for i in range(len(msgs) - 1, 0, -1):
+        m = msgs[i]
+        if m.get("role") != "user":
+            continue
+        for b in blocks(m):
+            if b.get("type") == "text" and b.get("text", "").strip() and not b["text"].lstrip().startswith(NOT_GLEB_CTX):
+                found = i
+                n -= 1
+                if n == 0:
+                    return i
+                break
+    return found  # меньше n сообщений: самое раннее из найденных
+
+
+NUDGE_CTX = 100_000  # 15.12 n-ctxmeasure: 48% вызовов выше 100k, медиана правки 140k
+NUDGE_GAP = 15       # не чаще раза в 15 ходов
+NUDGE_PAY = 40       # окупаемость медиана 36 вызовов, после правки обычно ещё 330 — берём с запасом
+
+
+def nudge(sid, s):
+    """15.12: короткий сигнал в строке счётчика, только когда маска выгодна: контекст ≥100k, выводы старше KEEP
+    сообщений дают ≥20k или ≥25% контекста, и правка окупится за ≤40 ходов (запись кэша 1h ×2.0 против чтения ×0.05).
+    Иначе ни одного лишнего знака. Выключить: FREE_NUDGE=0. Прежняя длинная подсказка ctx sum (10.12) убрана."""
+    if os.environ.get("FREE_NUDGE") == "0" or s["ctx"] < NUDGE_CTX or s["turns"] - s.get("nudged", -99) < NUDGE_GAP:
+        return ""
+    try:
+        msgs = json.load(open(os.path.join(CTX_ROOT, sid + ".json")))
+        import importlib.machinery, importlib.util
+        ld = importlib.machinery.SourceFileLoader("ctxmod", os.path.join(os.path.dirname(os.path.realpath(__file__)), "ctx"))
+        C = importlib.util.module_from_spec(importlib.util.spec_from_loader("ctxmod", ld)); ld.exec_module(C)
+    except (OSError, ValueError, ImportError, SyntaxError):
+        return ""
+    b = len(msgs) - KEEP - 1
+    if b < 2:
+        return ""
+    new = json.loads(json.dumps(msgs))
+    a = C.mask(new, 1, b)
+    if a is None:
+        return ""
+    saved = sum(tok(m) for m in msgs) - sum(tok(m) for m in new)
+    if saved < max(20_000, s["ctx"] * 0.25):
+        return ""
+    pay = max(1, round(C.PAYK * sum(tok(m) for m in new[a:]) / saved))
+    if pay > NUDGE_PAY:
+        return ""
+    s["nudged"] = s["turns"]
+    return f" | old outputs: `ctx mask {a}-{b}` frees ≈{saved // 1000}k, pays off in ≈{pay} turns"
+
+
+NOT_GLEB = ("<cross-session-message", "<local-command", "<command-", "<system-reminder>", "[Request interrupted", "Caveat:")
+def track(e, s):
+    """11.12: когда Глеб писал последний раз и когда чат последний раз слал отчёт (gleb-report)."""
+    ts, m = e.get("timestamp"), e.get("message") or {}
+    if not ts or e.get("isSidechain"):
+        return
+    c = m.get("content")
+    if e.get("type") == "user" and not e.get("isMeta"):
+        txt = c if isinstance(c, str) else " ".join(b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
+        if txt.strip() and not txt.lstrip().startswith(NOT_GLEB):
+            s["gleb_t"] = ts
+    elif e.get("type") == "assistant" and isinstance(c, list):
+        if any(b.get("type") == "tool_use" and "gleb-report" in str((b.get("input") or {}).get("command", "")) for b in c if isinstance(b, dict)):
+            s["rep_t"] = ts
+def report(s, cwd):
+    """11.12 Глеб: главный чат работает 30+ мин после его последнего сообщения — короткий отчёт (канал выбирает
+    gleb-report). Подчаты/узлы (SUBCHAT_ID), claude -p и тестовые прогоны не отчитываются. Повтор подсказки раз в 5 ходов."""
+    if os.environ.get("SUBCHAT_ID") or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED", "0") != "1" or not s.get("gleb_t"):
+        return ""
+    if "/evals/orch/real-runs/" in cwd or "/ot/" in cwd:
+        return ""
+    if 2 <= time.localtime().tm_hour < 7:  # 12.12 Глеб: ночью весточек нет, утром один отчёт --final
+        return ""
+    from datetime import datetime
+    ts = lambda k: datetime.fromisoformat(s[k].replace("Z", "+00:00")).timestamp() if s.get(k) else 0
+    since = time.time() - max(ts("gleb_t"), ts("rep_t"))
+    if since < float(os.environ.get("FREE_REPORT_MIN", "30")) * 60 or s["turns"] - s.get("rnudged", -99) < 5:
+        return ""
+    s["rnudged"] = s["turns"]
+    return (f"\n[harness] report: {int(since // 60)} min since Gleb's last message or your last report. Send him 2-4 plain"
+            " Russian lines now: what is done, what is next, when you expect to finish; if you need him (decision, login,"
+            " help), say that first and add --need. Command: `~/bin/gleb-report 'текст'` (it picks the channel: Mac"
+            " notification if he is at the Mac, else a chat bot). Do not explain subchat replies in the terminal"
+            " instead: the report is where he reads status.")
+def main():
+    d = json.loads(sys.stdin.read() or "{}")
+    path, sid = d.get("transcript_path") or "", "".join(c for c in str(d.get("session_id") or "") if c.isalnum() or c == "-")[:64]
+    if not path or not sid or not os.path.exists(path):
+        return
+    os.makedirs(STATE, exist_ok=True)
+    sp = os.path.join(STATE, sid + ".json")
+    try:
+        s = json.load(open(sp))
+    except (OSError, ValueError):
+        s = {"off": 0, "turns": 0, "inp": 0, "cr": 0, "cw": 0, "out": 0, "usd": 0.0, "ctx": 0, "t0": None, "last": ""}
+    if os.path.getsize(path) < s["off"]:  # файл переписан: считаем заново
+        s.update(off=0, turns=0, inp=0, cr=0, cw=0, out=0, usd=0.0, ctx=0, last="")
+    with open(path, "rb") as f:
+        f.seek(s["off"])
+        data = f.read()
+    end = data.rfind(b"\n") + 1
+    for line in data[:end].splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if s["t0"] is None and e.get("timestamp"):
+            s["t0"] = e["timestamp"]
+        track(e, s)
+        m = e.get("message") or {}
+        u = m.get("usage")
+        if e.get("type") != "assistant" or e.get("isSidechain") or not u or m.get("id") == s["last"]:
+            continue
+        s["last"] = m.get("id") or ""
+        i, cr, cw, o = (u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+        pi, po, rd = next((v for k, v in PRICE.items() if k in str(m.get("model"))), PRICE["opus-5-5"])
+        s["turns"] += 1
+        s["inp"] += i; s["cr"] += cr; s["cw"] += cw; s["out"] += o
+        h1 = (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+        s["usd"] += (i * pi + cr * pi * rd + (cw - h1) * pi * 1.25 + h1 * pi * 2.0 + o * po) / 1e6
+        s["ctx"] = i + cr + cw + o
+    s["off"] += end
+    json.dump(s, open(sp, "w"))
+    mins = ""
+    if s["t0"]:
+        try:
+            from datetime import datetime
+            t0 = datetime.fromisoformat(s["t0"].replace("Z", "+00:00")).timestamp()
+            mins = f" | {(time.time() - t0) / 60:.1f} min elapsed"
+        except ValueError:
+            pass
+    if not s["turns"]:  # ответ модели в transcript пишется после хука: первый вызов ещё без счёта
+        return
+    total_in = s["inp"] + s["cr"] + s["cw"]
+    line = (f"[harness] turn {s['turns'] + 1} | context {s['ctx']:,} tokens | total in {total_in:,} (cached {s['cr']:,}) "
+            f"out {s['out']:,} | ≈${s['usd']:.2f}{mins}") + nudge(sid, s) + report(s, d.get("cwd") or "")
+    json.dump(s, open(sp, "w"))
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}))
+
+
+try:
+    main()
+except Exception:
+    pass

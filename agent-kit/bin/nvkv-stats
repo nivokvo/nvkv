@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Собирает ~/.config/tty7/stats.json для вида «Статистика» в nvkv. Только stdlib.
+Источники: транскрипты (только числа), ponytail-ledger, usage.json, k2, подчаты.
+Транскрипты читаются инкрементально: счётчики лежат в ключе _cache самого stats.json."""
+import calendar, csv, glob, json, os, re, sys, tempfile, time
+from pathlib import Path
+
+HOME = Path(os.environ.get("NVKV_STATS_HOME") or Path.home())
+OUT = Path(os.environ.get("NVKV_STATS_OUT") or HOME / ".config/tty7/stats.json")
+GAP = 300  # пауза дольше 5 минут не считается работой агента
+RX_USAGE = re.compile(rb'"usage":\{"input_tokens":(\d+),"cache_creation_input_tokens":(\d+),"cache_read_input_tokens":(\d+),"output_tokens":(\d+)')
+RX_TS = re.compile(rb'"timestamp":"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)')
+RX_MSG = re.compile(rb'"id":"(msg_[^"]+)"')
+RX_MODEL = re.compile(rb'"model":"([^"<]+)"')
+CACHE_V = 2  # 2: в _cache есть hours и models; старый кэш пересобирается
+MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+errors = []
+
+
+def load(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def guard(name, fn, default):
+    try:
+        return fn()
+    except Exception as e:  # источника нет или формат поменялся: раздел пустой, файл всё равно пишем
+        errors.append(f"{name}: {type(e).__name__}")
+        return default
+
+
+_day = {}
+
+
+def day_hour(epoch):
+    b = int(epoch) // 600
+    if b not in _day:
+        lt = time.localtime(b * 600)
+        _day[b] = (time.strftime("%Y-%m-%d", lt), lt.tm_hour)
+    return _day[b]
+
+
+def day_of(epoch):
+    return day_hour(epoch)[0]
+
+
+def model_name(raw):
+    low = raw.lower()
+    for fam in ("opus", "sonnet", "haiku", "fable", "deepseek"):
+        if fam in low:
+            return "DeepSeek" if fam == "deepseek" else fam.capitalize()
+    return raw
+
+
+def scan(cache, week_start):
+    """Дополняет cache['files'], ['days'], ['hours'] (токены по часам) и ['models'] новыми строками транскриптов."""
+    files, days = cache.setdefault("files", {}), cache.setdefault("days", {})
+    hours, models = cache.setdefault("hours", {}), cache.setdefault("models", {})
+    root = str(HOME / ".claude/projects")
+    seen = set()
+    for p in glob.iglob(root + "/**/*.jsonl", recursive=True):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_mtime < week_start and p not in files:
+            continue
+        seen.add(p)
+        f = files.setdefault(p, {"off": 0, "ts": 0, "id": "", "tok": [0, 0]})
+        if st.st_size < f["off"]:  # файл переписали: счётчики не пересобрать по кускам
+            return None
+        if st.st_size == f["off"]:
+            continue
+        rel = p[len(root) + 1:].split("/")
+        sub = "subagents" in rel
+        sid = rel[1] if sub and len(rel) > 2 else Path(p).stem
+        with open(p, "rb") as fh:
+            fh.seek(f["off"])
+            for line in fh:
+                if not line.endswith(b"\n"):
+                    break  # недописанная строка: дочитаем в следующий раз
+                f["off"] += len(line)
+                asst = b'"type":"assistant"' in line
+                user = not asst and b'"type":"user"' in line
+                if not (asst or user):
+                    continue
+                m = RX_TS.search(line)
+                if not m:
+                    continue
+                ts = calendar.timegm(tuple(int(x) for x in m.groups()) + (0, 0, 0))
+                d = days.setdefault(day_of(ts), {}).setdefault(sid, [0, 0, 0, 0])  # tokens, out, turns, ms
+                human = user and not sub and b"tool_result" not in line and b'"isMeta":true' not in line
+                if user and not human and not sub and b"tool_result" not in line:
+                    f["ts"] = ts
+                    continue
+                if f["ts"] and 0 < ts - f["ts"] <= GAP and not human:
+                    d[3] += (ts - f["ts"]) * 1000
+                f["ts"] = ts
+                if human:
+                    d[2] += 1
+                if asst:
+                    u = RX_USAGE.search(line)
+                    if not u:
+                        continue
+                    n = [int(x) for x in u.groups()]
+                    tot, out = sum(n), n[3]
+                    mid = RX_MSG.search(line)
+                    mid = mid.group(1).decode() if mid else ""
+                    same = mid and mid == f["id"]  # тот же ответ, записанный несколькими блоками
+                    dt = tot - f["tok"][0] if same else tot
+                    d[0] += dt
+                    d[1] += out - f["tok"][1] if same else out
+                    day, hr = day_hour(ts)
+                    hours.setdefault(day, [0] * 24)[hr] += dt
+                    mm = RX_MODEL.search(line)
+                    if mm:
+                        name = model_name(mm.group(1).decode())
+                        md = models.setdefault(day, {})
+                        md[name] = md.get(name, 0) + dt
+                    f["id"], f["tok"] = mid, [tot, out]
+    for p in [p for p in files if p not in seen]:
+        del files[p]
+    for tbl in (days, hours, models):
+        for k in [k for k in tbl if k < day_of(week_start)]:
+            del tbl[k]
+    return cache
+
+
+def names():
+    out = {}
+    for p in glob.glob(str(HOME / ".claude/sessions/*.json")):
+        d = load(p, {})
+        if d.get("sessionId") and d.get("name"):
+            out[d["sessionId"]] = d["name"]
+    return out
+
+
+def ledger_rows():
+    rows = []
+    for p in glob.glob(str(HOME / ".config/ponytail/band/*.csv")):
+        try:
+            with open(p, newline="") as fh:
+                rows += list(csv.DictReader(fh))
+        except OSError:
+            pass
+    return rows
+
+
+def num(s):
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fmt_tokens(n):
+    return str(int(n)) if n < 1000 else f"{n/1e3:.1f}k" if n < 1e6 else f"{n/1e6:.1f}M"
+
+
+def build():
+    now = time.time()
+    today = day_of(now)
+    week_days = [day_of(now - i * 86400) for i in range(7)]
+    lt = time.localtime(now)
+    midnight = time.mktime(time.strptime(today, "%Y-%m-%d"))
+    back = lambda i: day_of(midnight - i * 86400 + 43200)  # полдень: переход на летнее время не сдвигает день
+    mon = lt.tm_wday  # 0 = понедельник
+    keep = max(mon + 7, lt.tm_mday - 1, 6)  # прошлая неделя, месяц и скользящие 7 суток
+    week_start = midnight - keep * 86400
+    prev = load(OUT, {}) or {}
+    cache = prev.get("_cache") if isinstance(prev.get("_cache"), dict) else {}
+    if cache.get("v") != CACHE_V:
+        cache = {}
+    cache = guard("transcripts", lambda: scan(cache, week_start), cache)
+    if cache is None:  # файл переписан: пересобрать с нуля
+        cache = guard("transcripts", lambda: scan({}, week_start), {})
+    if isinstance(cache, dict):
+        cache["v"] = CACHE_V
+    days = (cache or {}).get("days", {})
+    rows = guard("ponytail", ledger_rows, [])
+
+    def agg(keys):
+        per = {}
+        for k in keys:
+            for sid, v in days.get(k, {}).items():
+                a = per.setdefault(sid, [0, 0, 0, 0])
+                for i in range(4):
+                    a[i] += v[i]
+        act = {s: a for s, a in per.items() if a[0] or a[2]}
+        usd = sum(num(r.get("cost_usd")) for r in rows if (r.get("started") or "")[:10] in keys)
+        return {"chats": len(act), "turns": sum(a[2] for a in act.values()),
+                "tokens": sum(a[0] for a in act.values()),
+                "agent_seconds": round(sum(a[3] for a in act.values()) / 1000),
+                "usd": round(usd, 2)}, act
+
+    t, t_act = agg([today])
+    w, _ = agg(week_days)
+    subs = [d for d in (load(p) for p in glob.glob(str(HOME / ".config/tty7/subchats/*.json"))) if isinstance(d, dict) and d.get("created")]
+
+    # лимиты
+    u = None
+    for p in (HOME / ".config/tty7/usage.json", HOME / ".config/cmux/claude-sessions/usage.json"):
+        u = load(p)
+        if isinstance(u, dict):
+            break
+    u = u if isinstance(u, dict) else {}
+    lim = {"five_hour_pct": None, "week_pct": None, "five_hour_reset": None, "week_reset": None}
+    for k, pre in (("five_hour", "five_hour"), ("seven_day", "week")):
+        x = u.get(k) or {}
+        if isinstance(x, dict) and (x.get("reset") or 0) > now:  # прошедший сброс = цифра устарела
+            lim[pre + "_pct"], lim[pre + "_reset"] = x.get("pct"), x.get("reset")
+
+    # by_chat
+    nm = names()
+    by_name = {}
+    for r in rows:
+        by_name[(r.get("key") or "").split("-")[0]] = r.get("name") or ""
+    folders = (load(HOME / ".config/tty7/chats.json", {}) or {}).get("assign", {})
+    top = sorted(t_act.items(), key=lambda kv: -kv[1][0])[:10]
+    by_chat = []
+    for sid, a in top:
+        title = nm.get(sid) or by_name.get(sid.split("-")[0]) or sid[:8]
+        by_chat.append({"title": title[:60], "tokens": a[0], "minutes": round(a[3] / 60000, 1)})
+
+    # board
+    board = []
+    if rows:
+        cost = sum(num(r.get("cost_usd")) for r in rows)
+        mins = sum(num(r.get("agent_minutes")) for r in rows)
+        toks = sum(num(r.get("tokens_total")) for r in rows)
+        reuse = [num(r["reuse_pct"]) for r in rows if r.get("reuse_pct") not in (None, "")]
+        board += [{"name": "ponytail: задач", "value": str(len(rows))},
+                  {"name": "ponytail: расход", "value": f"${cost:.2f}"},
+                  {"name": "ponytail: время агентов", "value": f"{int(mins // 60)}h {int(mins % 60)}m"},
+                  {"name": "ponytail: токены", "value": fmt_tokens(toks)},
+                  {"name": "ponytail: тесты прошли", "value": str(sum(r.get("tests") == "passed" for r in rows))}]
+        if reuse:
+            board.append({"name": "ponytail: reuse", "value": f"{sum(reuse)/len(reuse):.0f}%"})
+    k2 = HOME / ".local/state/k2"
+    les = load(k2 / "lessons.json")
+    if isinstance(les, list):
+        board.append({"name": "k2: уроков активно", "value": str(sum(x.get("status") == "active" for x in les))})
+    try:
+        ev = []
+        for l in open(k2 / "ledger.jsonl"):
+            try:
+                ev.append(json.loads(l))
+            except ValueError:
+                pass  # битая строка журнала не должна гасить раздел
+        done = [e for e in ev if isinstance(e, dict) and e.get("ev") == "done"]
+        board.append({"name": "k2: задач закрыто", "value": str(len(done))})
+        board.append({"name": "k2: без правок", "value": f"{sum(e.get('verdict') == 'ok' for e in done)} из {len(done)}"})
+    except OSError:
+        pass
+    if subs:
+        td = sum(day_of(d["created"]) == today for d in subs)
+        board.append({"name": "подчатов заведено", "value": f"{len(subs)} (сегодня {td})"})
+
+    # периоды для вида «Статистика»: формат в ~/Documents/Projects/orchestration/docs/STATS-SPEC.md
+    hrs, mdl = (cache or {}).get("hours", {}), (cache or {}).get("models", {})
+
+    def period(key, title, keys, hourly, cur, limit, size):
+        s, _ = agg(keys)
+        m = {}
+        for k in keys:
+            for n, v in mdl.get(k, {}).items():
+                m[n] = m.get(n, 0) + v
+        total = sum(m.values())
+        p = {"key": key, "title": title, "tokens": s["tokens"], "chats": s["chats"],
+             "subchats": sum(day_of(d["created"]) in keys for d in subs if isinstance(d["created"], (int, float))),
+             "limit_pct": limit, "days_active": sum(any(v[0] or v[2] for v in days.get(k, {}).values()) for k in keys),
+             "cur": cur,
+             "by_model": {n: round(v / total, 3) for n, v in sorted(m.items(), key=lambda kv: -kv[1]) if total and v > 0}}
+        if hourly:
+            p["by_hour"] = list(hrs.get(keys[0], [0] * 24))
+        else:
+            p["by_day"] = ([sum(hrs.get(k, [])) for k in keys] + [0] * size)[:size]
+        return p
+
+    dim = calendar.monthrange(lt.tm_year, lt.tm_mon)[1]
+    periods = guard("periods", lambda: [
+        period("today", "Сегодня", [today], True, lt.tm_hour, lim["five_hour_pct"], 24),
+        period("yest", "Вчера", [back(1)], True, None, None, 24),
+        period("week", "Эта неделя", [back(i) for i in range(mon, -1, -1)], False, mon, lim["week_pct"], 7),
+        period("prev", "Прошлая неделя", [back(i) for i in range(mon + 7, mon, -1)], False, None, None, 7),
+        period("month", MONTHS[lt.tm_mon - 1], [back(i) for i in range(lt.tm_mday - 1, -1, -1)], False, lt.tm_mday - 1, None, dim),
+    ], [])
+
+    return {"updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "today": t, "week": w, "limits": lim,
+            "board": board, "by_chat": by_chat, "periods": periods, "errors": errors, "_cache": cache}
+
+
+def main():
+    data = build()
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=OUT.parent, prefix=".stats-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)
+    if "-v" in sys.argv:
+        print(json.dumps({k: v for k, v in data.items() if k != "_cache"}, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

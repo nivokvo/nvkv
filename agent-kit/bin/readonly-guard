@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Хук PreToolUse узла только на чтение (09.12, из Orca: проверяющий зажат списком команд, а не просьбой).
+Включается subchat --readonly / subgraph для ревьюера и судьи. Разрешено: чтение, поиск, git на чтение, тесты и check-скрипты,
+запись только в $TMPDIR, /tmp, /dev/null; свои команды subchat (кроме new/close), k2. Остальное — отказ с причиной (exit 2).
+Не песочница: тест или check.sh может писать что хочет; это защита от правок «по пути», не от злого умысла."""
+import json, os, re, shlex, sys
+
+READ = {"cat", "ls", "head", "tail", "wc", "grep", "rg", "egrep", "fgrep", "awk", "sed", "find", "fd", "jq", "yq", "diff", "cmp",
+        "stat", "file", "du", "df", "tree", "date", "pwd", "which", "type", "command", "echo", "printf", "true", "false", "test", "[",
+        "sort", "uniq", "cut", "tr", "nl", "column", "basename", "dirname", "realpath", "readlink", "md5", "shasum", "sha256sum",
+        "cd", "env", "sleep", "xxd", "hexdump", "strings", "less", "more", "comm", "paste", "fold", "rev", "seq", "expr", "bc",
+        "ps", "pgrep", "lsof", "uname", "sw_vers", "whoami", "id", "hostname", "otool", "plutil", "mdls", "sips", "pdftotext",
+        "skills", "ctx", "ai-budget", "harness-stats", "tsc", "eslint", "ruff", "mypy", "shellcheck", "mkdir", "screencapture"}
+TEST = {"pytest": True, "cargo": {"test", "check", "clippy"}, "npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run"},
+        "go": {"test", "vet", "build"}, "swift": {"test", "build"}, "make": {"test", "check"}}
+GIT = {"diff", "log", "show", "status", "blame", "grep", "rev-parse", "ls-files", "branch", "describe", "shortlog", "rev-list", "merge-base", "cat-file"}
+SUB_OK = {"done", "ask", "tell", "note", "board", "progress", "list", "read"}
+TMP = [os.path.realpath(p) for p in (os.environ.get("TMPDIR", "/tmp"), "/tmp", "/private/tmp", "/dev/null", "/dev/stdout", "/dev/stderr")]
+
+
+def tmp_ok(path):
+    p = os.path.realpath(os.path.expanduser(path.strip("'\"")))
+    return any(p == t or p.startswith(t.rstrip("/") + "/") for t in TMP) or path.startswith(("$TMPDIR", "${TMPDIR")) or path in ("&1", "&2")
+
+
+def segment(words):
+    """None — можно, иначе причина."""
+    while words and re.fullmatch(r"\w+=.*", words[0]):  # VAR=x cmd
+        words = words[1:]
+    if not words:
+        return None
+    w0 = os.path.basename(words[0])
+    rest = words[1:]
+    if w0 in ("sudo", "xargs", "nohup", "time", "timeout", "exec"):
+        rest2 = [w for w in rest if not w.startswith("-")]
+        return segment(rest2[1:] if w0 == "timeout" else rest2) if w0 != "sudo" else "sudo"
+    if w0 in ("bash", "sh", "zsh"):
+        if rest and not rest[0].startswith("-") and re.search(r"(^|/)(checks?|tests?)/|check[^/]*\.sh$|test[^/]*\.sh$", rest[0]):
+            return None
+        return f"{w0} разрешён только для checks/*.sh и test*.sh"
+    if w0 in ("python3", "python"):
+        if rest[:2] == ["-m", "pytest"] or (rest and re.search(r"(^|/)test_[^/]*\.py$|(^|/)(checks?|tests?)/", rest[-1] if rest[0] == "-I" else rest[0])):
+            return None
+        return "python только для тестов (python3 test_*.py, -m pytest)"
+    if w0 == "sed" and any(w.startswith("-i") or w == "--in-place" for w in rest):
+        return "sed -i правит файл"
+    if w0 == "find" and any(w in ("-delete", "-exec", "-execdir", "-ok") for w in rest):
+        return "find с -delete/-exec"
+    if w0 == "awk" and re.search(r"system\s*\(|>\s*\"", " ".join(rest)):
+        return "awk с system() или записью"
+    if w0 == "mkdir":
+        return None if all(w.startswith("-") or tmp_ok(w) for w in rest) else "mkdir только во временной папке"
+    if w0 == "screencapture":
+        return None if rest and tmp_ok(rest[-1]) else "снимок только во временную папку"
+    if w0 in READ:
+        return None
+    if w0 == "git":
+        sub = next((w for w in rest if not w.startswith("-")), "")
+        return None if sub in GIT else f"git {sub}: только чтение ({', '.join(sorted(GIT))})"
+    if w0 == "curl":
+        bad = {"-X", "-d", "--data", "-F", "--form", "-T", "--upload-file", "--data-raw", "--data-binary", "-o", "-O", "--output"}
+        hit = [w for w in rest if w in bad or w.startswith(("--data", "-XPOST", "-XPUT", "-XDELETE"))]
+        return f"curl {hit[0]}: только GET без записи файла" if hit else None
+    if w0 in ("subchat", "k2"):
+        sub = rest[0] if rest else ""
+        if w0 == "k2" or sub in SUB_OK:
+            return None
+        return f"subchat {sub}: проверяющему только {', '.join(sorted(SUB_OK))}"
+    if w0 in TEST:
+        subs = TEST[w0]
+        return None if subs is True or not isinstance(subs, set) or (rest and rest[0] in subs) else f"{w0} {rest[0] if rest else ''}: только тесты"
+    return f"«{w0}» не в списке чтения"
+
+
+def check(cmd):
+    if "`" in cmd:
+        return "обратные кавычки: перепиши без них"
+    for inner in re.findall(r"\$\(([^()]*)\)", cmd):
+        why = check(inner)
+        if why:
+            return why
+    cmd = re.sub(r"\$\([^()]*\)", "X", cmd)
+    cmd = re.sub(r"(<<-?\s*['\"]?(\w+)['\"]?[^\n]*)\n.*?\n\2[ \t]*$", r"\1", cmd, flags=re.S | re.M)  # heredoc: тело — данные
+    for m in re.finditer(r"(\d?>>?|&>)\s*([^\s;|&]+)", cmd):
+        if not tmp_ok(m.group(2)):
+            return f"запись в {m.group(2)}: только $TMPDIR или /dev/null"
+    for part in re.split(r"\|\||&&|[;|\n]|&(?!\d|>)", cmd):
+        part = re.sub(r"(\d?>>?|&>|<)\s*[^\s;|&]+", " ", part).strip().strip("(){} ")
+        if not part:
+            continue
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            words = part.split()
+        if words and words[0] == "tee":
+            if all(w.startswith("-") or tmp_ok(w) for w in words[1:]):
+                continue
+            return "tee в файл вне $TMPDIR"
+        why = segment(words)
+        if why:
+            return why
+    return None
+
+
+def main():
+    data = json.load(sys.stdin)
+    tool = data.get("tool_name", "")
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        why = "правка файлов"
+    elif tool == "Bash":
+        why = check(data.get("tool_input", {}).get("command", ""))
+    else:
+        why = None
+    if why:
+        print(f"Узел только на чтение: {why}. Нашёл, что исправить, — напиши в отчёте, правит автор.", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # сломался разбор — лучше отказ, чем правка
+        print(f"readonly-guard: {e}; перепиши команду проще", file=sys.stderr)
+        sys.exit(2)

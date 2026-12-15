@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""ctx: правка своего контекста в claude-free (как у Freehand). Файл: то, что уходит модели в следующем запросе.
+  ctx [ls [A-B]]        сообщения: номер, роль, что внутри, ≈токены
+  ctx show N            сообщение N целиком (JSON)
+  ctx cut A-B [KEEP]    длинные тексты и выводы в A..B (или в одном N): оставить начало и конец, всего ~KEEP символов (по умолчанию 600)
+  ctx mask A-B          в A..B проза и слова Глеба дословно, вызовы одной строкой, выводы и картинки прочь (пути: ctx paths)
+  ctx drop A-B          выкинуть сообщения A..B (A — ответ модели, B — результаты его вызовов)
+  ctx sum A-B 'текст'   выкинуть A..B и оставить вместо них текст-выжимку
+  ctx path              путь к файлу
+Последние 2 сообщения (текущий ход) не трогаются. Можно править файл и самому: JSON-массив, одно сообщение на строку."""
+import json, os, re, sys
+from collections import Counter
+
+ROOT = os.environ.get("FREE_CTX_ROOT") or os.path.expanduser("~/.local/state/free-ctx")
+
+
+def fpath():
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    p = os.environ.get("FREE_CONTEXT") or os.path.join(ROOT, sid + ".json")
+    if not sid and not os.environ.get("FREE_CONTEXT") or not os.path.exists(p):
+        sys.exit("ctx: файла контекста нет (работает только в claude-free, после первого запроса)")
+    return p
+
+
+def load(p):
+    return json.load(open(p))
+
+
+def save(p, msgs):
+    tmp = p + ".edit"
+    open(tmp, "w").write("[\n" + ",\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n]\n")
+    os.replace(tmp, p)
+
+
+def blocks(m):
+    c = m.get("content")
+    return [{"type": "text", "text": c}] if isinstance(c, str) else (c or [])
+
+
+def text_of(b):
+    if b.get("type") == "text":
+        return b.get("text", "")
+    if b.get("type") == "tool_result":
+        c = b.get("content")
+        return c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+    return ""
+
+
+def tok(m):
+    """11.12: картинка ≈1600 токенов, её base64 не считаем (раньше одна картинка выходила в ≈146k)."""
+    n = 0
+    for b in blocks(m):
+        if b.get("type") == "image":
+            n += 1600
+            continue
+        if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+            for x in b["content"]:
+                if isinstance(x, dict) and x.get("type") == "image":
+                    n += 1600
+                else:
+                    n += len(json.dumps(x, ensure_ascii=False)) // 3
+            n += 20
+            continue
+        n += len(json.dumps(b, ensure_ascii=False)) // 3
+    return n
+
+
+NOT_GLEB = ("<cross-session-message", "<local-command", "<command-", "<system-reminder>", "[Request interrupted",
+            "Caveat:", "<bash-", "[выжимка", "[убраны", "[ctx mask", "This session is being continued")
+
+
+def gleb_last(msgs):
+    """11.12: индекс последнего настоящего сообщения Глеба (текущая задача) или -1. В выжимку его не прятать:
+    11.12 подсказка счётчика предложила ctx sum 2-149, куда попала текущая задача Глеба (сообщение 127)."""
+    for i in range(len(msgs) - 1, 0, -1):
+        m = msgs[i]
+        if m.get("role") != "user":
+            continue
+        for b in blocks(m):
+            if b.get("type") == "text" and b.get("text", "").strip() and not b["text"].lstrip().startswith(NOT_GLEB):
+                return i
+    return -1
+
+
+def brief(m):
+    out = []
+    for b in blocks(m):
+        t = b.get("type")
+        if t == "text":
+            out.append("text " + repr(b.get("text", "")[:70]))
+        elif t == "tool_use":
+            inp = b.get("input") or {}
+            out.append(f"{b.get('name')}: " + repr(str(inp.get("command") or inp.get("file_path") or inp)[:70]))
+        elif t == "tool_result":
+            out.append(f"result {len(text_of(b))} ch " + repr(text_of(b)[:50]))
+        elif t in ("thinking", "redacted_thinking"):
+            out.append("thinking")
+        else:
+            out.append(str(t))
+    return "; ".join(out)
+
+
+def rng(s, n):
+    a, _, b = s.partition("-")
+    a, b = int(a), int(b or a)
+    if not (0 <= a <= b < n):
+        sys.exit(f"ctx: диапазон {s} вне 0..{n - 1}")
+    if b >= n - 2:
+        sys.exit("ctx: последние 2 сообщения — текущий ход, их не трогаю")
+    return a, b
+
+
+def role(msgs, i):
+    return msgs[i].get("role") if 0 <= i < len(msgs) else None
+
+
+def ok_range(msgs, i, j):
+    new = msgs[:i] + msgs[j + 1:]
+    k = i - 1
+    while k >= 0 and role(new, k) == "system":
+        k -= 1
+    return role(new, k) == "user" and check(tidy(new)) is None
+
+
+def snap(msgs, i, j):
+    """15.12: 35 из 85 вызовов ctx sum отклонялись из-за границ (A на результатах вызовов, B на ответе модели).
+    Сдвигаем к целым ходам: A на ответ модели (назад, чтобы убрать и результаты на A), B на результаты вызовов
+    (вперёд, если там только результаты и это не текущий ход; иначе назад)."""
+    n, g = len(msgs), gleb_last(msgs)
+    if ok_range(msgs, i, j):
+        return i, j  # годные границы не трогаем
+    while i > 0 and role(msgs, i) == "system" and role(msgs, i + 1) == "user":
+        i += 1
+    if role(msgs, i) == "user":
+        k = i - 1
+        while k > 0 and role(msgs, k) == "system":
+            k -= 1
+        if role(msgs, k) == "assistant":
+            i = k
+    while role(msgs, j) == "system" and j > i:
+        j -= 1
+    if role(msgs, j) == "assistant":
+        q = j + 1
+        while q < n and role(msgs, q) == "system":
+            q += 1
+        res = role(msgs, q) == "user" and any(b.get("type") == "tool_result" for b in blocks(msgs[q]))
+        if res and q < n - 2 and q != g:
+            j = q
+        else:
+            k = j - 1
+            while k > i and role(msgs, k) != "user":
+                k -= 1
+            j = k
+    return i, j
+
+
+def check(msgs):
+    """Цепочка, которую примет API: роли чередуются, у каждого вызова есть результат сразу за ним."""
+    for i, m in enumerate(msgs):  # system-сообщение (не пустая директива) стоит только перед ответом модели или в конце
+        if m.get("role") == "system" and m.get("content") != [] and i + 1 < len(msgs) and msgs[i + 1].get("role") != "assistant":
+            return f"сообщение {i} (system) должно стоять перед ответом модели"
+    conv = [(i, m) for i, m in enumerate(msgs) if m.get("role") != "system"]
+    if conv and conv[0][1].get("role") != "user":
+        return "первое сообщение должно быть от user"
+    for k, (i, m) in enumerate(conv):
+        if k and m.get("role") == conv[k - 1][1].get("role"):
+            return f"подряд две роли {m.get('role')} (сообщения {conv[k - 1][0]} и {i})"
+        ids = {b.get("id") for b in blocks(m) if b.get("type") == "tool_use"}
+        got = {b.get("tool_use_id") for b in blocks(m) if b.get("type") == "tool_result"}
+        prev = {b.get("id") for b in blocks(conv[k - 1][1]) if b.get("type") == "tool_use"} if k else set()
+        if got - prev:
+            return f"в сообщении {i} результат вызова, которого нет в предыдущем ответе"
+        if prev - got and m.get("role") == "user":
+            return f"в сообщении {i} нет результатов вызовов из {conv[k - 1][0]}"
+        if ids and k + 1 < len(conv) and ids - {b.get("tool_use_id") for b in blocks(conv[k + 1][1]) if b.get("type") == "tool_result"}:
+            return f"у вызовов в {i} нет результата в следующем сообщении"
+    return None
+
+
+def meter(m):
+    txt = " ".join(text_of(b) for b in blocks(m))
+    return m.get("role") == "system" and ("[harness]" in txt or "hook additional context" in txt)
+
+
+def tidy(msgs):
+    """Строки счётчика и подсказки хуков (role system) после вырезки могли остаться не перед ответом модели: их выкидываем."""
+    out = []
+    for i, m in enumerate(msgs):
+        nxt = msgs[i + 1].get("role") if i + 1 < len(msgs) else None
+        txt = " ".join(text_of(b) for b in blocks(m))
+        if (m.get("role") == "system" and m.get("content") != [] and nxt not in (None, "assistant")
+                and ("[harness]" in txt or "hook additional context" in txt)):
+            continue
+        out.append(m)
+    return out
+
+
+PAYK = 39  # (2.0 - 0.05) / 0.05: запись кэша 1h против чтения, Opus 5.5
+
+
+PATH = re.compile(r"(?:/Users|/private|/tmp|~)/[\w.\-/@+]+\w")
+
+
+def lost_paths(gone, kept, extra="", top=40):
+    """1212 (строка 11 мемо): пути, с которыми модель работала в убранных сообщениях (вызовы инструментов),
+    а в оставшемся контексте их нет. Без них после правки 1,5% путей искались заново (ctxloss.py)."""
+    n = Counter()
+    for m in gone:
+        for b in blocks(m):
+            if b.get("type") == "tool_use":
+                n.update(PATH.findall(json.dumps(b.get("input"), ensure_ascii=False)))
+    have = json.dumps(kept, ensure_ascii=False) + extra
+    # 13.12: правка 12.12 22:41 убрала 102 пути, top=25 отрезал путь, который был дважды в вызовах,
+    # и его искали заново. Шум (вывод фоновых задач, $TMPDIR) не берём, файлы (есть расширение или bin/) — вперёд.
+    noise = re.compile(r"^(/private/tmp/claude-|/private/var/folders/|/var/folders/|/tmp/)|/tasks/\w+\.output$")
+    filelike = lambda x: "." in x.rsplit("/", 1)[-1] or "/bin/" in x
+    cand = [x for x, _ in n.most_common() if not noise.search(x) and not re.search(re.escape(x) + r"(?![\w.\-/])", have)]
+    cand.sort(key=lambda x: not filelike(x))  # sort устойчивый: внутри групп порядок по частоте
+    return cand[:top]
+
+
+def short(t, keep):
+    if len(t) <= keep:
+        return t
+    h = keep * 2 // 3
+    return t[:h] + f"\n…[ctx: вырезано {len(t) - keep} символов]…\n" + t[-(keep - h):]
+
+
+MASK_KEEP = 200  # вывод короче — оставить дословно: «ok», ошибка, число дешевле перезапуска
+
+
+def call_line(b):
+    """Вызов одной строкой: короткие поля (путь, шаблон, url) целиком, команда — первые 160 знаков в строку,
+    тела (content, old_string, new_string) прочь. 15.12: аргументы вызовов — 21% контекста (n-ctxmeasure)."""
+    inp = b.get("input") or {}
+    out = {}
+    for k, v in inp.items():
+        if k in ("content", "old_string", "new_string", "edits", "data"):
+            continue
+        if not isinstance(v, str):
+            if len(json.dumps(v, ensure_ascii=False)) <= 160:
+                out[k] = v  # флаги и числа как есть
+            continue
+        v = " ".join(v.split())
+        out[k] = v if len(v) <= 160 or k in ("file_path", "path", "url") else v[:160] + "…"
+    return out
+
+
+def mask(msgs, i, j, keep=MASK_KEEP):
+    """15.12 (ресерч «What was I doing?», arXiv 2611.38421): проза модели и сообщения Глеба дословно, вызовы строкой,
+    выводы и картинки прочь. Сообщения не удаляются, цепочка ролей та же. Возвращает первое изменённое или None."""
+    first = None
+    for x in range(i, j + 1):
+        m = msgs[x]
+        if m.get("role") == "system" or isinstance(m.get("content"), str):
+            continue
+        new = []
+        for b in m["content"]:
+            t = b.get("type")
+            if t == "image":
+                b = {"type": "text", "text": "[ctx mask: картинка убрана]"}
+            elif t == "tool_use":
+                short_in = call_line(b)
+                if short_in != (b.get("input") or {}):
+                    b = dict(b, input=short_in)
+            elif t == "tool_result":
+                c = b.get("content")
+                img = isinstance(c, list) and any(isinstance(y, dict) and y.get("type") == "image" for y in c)
+                n = len(text_of(b))
+                if img or n > keep:
+                    b = dict(b, content=[{"type": "text", "text": f"[ctx mask: вывод {n} симв." + (" и картинка" if img else "") + " убран]"}])
+            new.append(b)
+        if new != m["content"]:
+            msgs[x] = dict(m, content=new)
+            first = x if first is None else first
+    return first
+
+
+def stash(p, gone):
+    """12.12 (строка 11): все пути из убранных сообщений, включая вывод команд, — в файл рядом; в контекст не идут.
+    Потеря после фикса была путём, который мелькнул только в выводе (~/bin/some-script). Найти: ctx paths слово."""
+    n = []
+    for m in gone:
+        for b in blocks(m):
+            n += PATH.findall(text_of(b) if b.get("type") != "tool_use" else json.dumps(b.get("input"), ensure_ascii=False))
+    f = os.path.expanduser("~/.local/state/ctx-paths/") + os.path.basename(str(p)) + ".txt"
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    old = set(open(f).read().split("\n")) if os.path.exists(f) else set()
+    new = [x for x in dict.fromkeys(n) if x not in old and len(x) > 4 and "/" in x]
+    if new: open(f, "a").write("\n".join(new) + "\n")
+    return f
+
+
+def main():
+    a = sys.argv[1:] or ["ls"]
+    p = fpath()
+    msgs = load(p)
+    cmd = a[0]
+    if cmd == "path":
+        return print(p)
+    if cmd == "ls":
+        lo, hi = (map(int, a[1].split("-")) if len(a) > 1 and "-" in a[1] else (0, len(msgs) - 1))
+        for i in range(lo, hi + 1):
+            m = msgs[i]
+            print(f"{i:4} {m.get('role', '?')[:4]:4} {tok(m):7,}  {brief(m)[:150]}")
+        return print(f"всего {len(msgs)} сообщений, ≈{sum(tok(m) for m in msgs):,} токенов")
+    if cmd == "paths":
+        f = os.path.expanduser("~/.local/state/ctx-paths/") + os.path.basename(str(p)) + ".txt"
+        w = [x.lower() for x in a[1:]]
+        return print("\n".join(x for x in (open(f).read().split("\n") if os.path.exists(f) else []) if x and all(k in x.lower() for k in w)))
+    if cmd == "show":
+        return print(json.dumps(msgs[int(a[1])], ensure_ascii=False, indent=1))
+    before = sum(tok(m) for m in msgs)
+    first = None  # с какого сообщения кэш пишется заново
+    if cmd == "cut":
+        i, j = rng(a[1], len(msgs))
+        first = i
+        keep = int(a[2]) if len(a) > 2 else 600
+        # 15.12: cut по диапазону. Выводы старше 20 сообщений — медиана 19–20% контекста (evals/pi/ctx-v2/README.md);
+        # в диапазоне режем только выводы: проза модели и слова Глеба целы, пути вырезанного — в ctx paths.
+        gone, many = [], j > i
+        for m in msgs[i:j + 1]:
+            if m.get("role") == "system":
+                continue
+            if isinstance(m.get("content"), str) and not many:
+                if len(m["content"]) > keep:
+                    gone.append({"content": [{"type": "text", "text": m["content"]}]})
+                m["content"] = short(m["content"], keep)
+            for b in blocks(m):
+                if b.get("type") == "text" and not many:
+                    if len(b["text"]) > keep:
+                        gone.append({"content": [dict(b)]})
+                    b["text"] = short(b["text"], keep)
+                elif b.get("type") == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, str):
+                        if len(c) > keep:
+                            gone.append({"content": [{"type": "text", "text": c}]})
+                        b["content"] = short(c, keep)
+                    else:
+                        for x in c or []:
+                            if isinstance(x, dict) and x.get("type") == "text":
+                                if len(x["text"]) > keep:
+                                    gone.append({"content": [dict(x)]})
+                                x["text"] = short(x["text"], keep)
+        stash(p, gone)
+    elif cmd == "mask":
+        i, j = rng(a[1], len(msgs))
+        orig = json.loads(json.dumps(msgs[i:j + 1]))
+        first = mask(msgs, i, j)
+        if first is None:
+            sys.exit(f"ctx: в {a[1]} нечего убирать (выводы короткие, вызовы и так в строку)")
+        lost = lost_paths(orig, msgs)
+        stash(p, orig)
+        k = next((x for x in range(i, j + 1) if msgs[x].get("role") == "user"), None)
+        if k is not None:  # заметка: что убрано и где взять
+            msgs[k] = dict(msgs[k], content=blocks(msgs[k]) + [{"type": "text", "text": f"[ctx mask {i}-{j}: выводы команд и картинки"
+                " убраны, вызовы укорочены; нужен вывод — запусти команду снова" + (" | пути: " + " ".join(lost) if lost else "")
+                + " | ещё пути: ctx paths слово]"}])
+            first = min(first, k)
+    elif cmd in ("drop", "sum"):
+        i0, j0 = rng(a[1], len(msgs))
+        i, j = snap(msgs, i0, j0)
+        if j < i:
+            sys.exit(f"ctx: в {a[1]} нет целого хода (ответ модели + результаты его вызовов). Посмотри ctx ls {a[1]}.")
+        if (i, j) != (i0, j0):
+            print(f"ctx: границы {i0}-{j0} сдвинул до целых ходов: {i}-{j}")
+        new = msgs[:i] + msgs[j + 1:]
+        lost = lost_paths(msgs[i:j + 1], new, " ".join(a[2:]) if cmd == "sum" else "")
+        stash(p, msgs[i:j + 1])
+        note = ((" | пути: " + " ".join(lost)) if lost else "") + " | ещё пути: ctx paths слово"
+        if cmd == "drop" and lost:
+            k = i - 1
+            while k >= 0 and new[k].get("role") == "system":
+                k -= 1
+            if k >= 0 and new[k].get("role") == "user":
+                first = k
+                new[k] = dict(new[k], content=blocks(new[k]) + [{"type": "text", "text": f"[убраны {i}-{j}]{note}"}])
+        if cmd == "sum":
+            force = "--force" in a
+            a = [x for x in a if x != "--force"]
+            g = gleb_last(msgs)
+            if i <= g <= j and not force:
+                sys.exit(f"ctx: в диапазоне {i}-{j} последнее сообщение Глеба ({g}) — это текущая задача, выжимка её сотрёт."
+                         f" Возьми {i}-{g - 1} или добавь --force, если задача правда закрыта.")
+            if len(a) < 3:
+                sys.exit("ctx sum A-B 'текст'")
+            k = i - 1
+            while k >= 0 and new[k].get("role") == "system":
+                k -= 1
+            if k < 0 or new[k].get("role") != "user":
+                sys.exit("ctx: перед A должно стоять сообщение user (A — ответ модели)")
+            first = k
+            new[k] = dict(new[k], content=blocks(new[k]) + [{"type": "text", "text": f"[выжимка сообщений {i}-{j}] " + " ".join(a[2:]) + note}])
+            # 10.12: system-директива перед A (инструкции, effort) осталась бы перед выжимкой user и ломала цепочку:
+            # переносим её к следующему ответу модели, сливая с system, что там уже стоит.
+            orph = [m for m in new[k + 1:i] if not meter(m)]
+            if orph:
+                new = new[:k + 1] + [m for m in new[k + 1:i] if meter(m)] + new[i:]
+                q = next((x for x in range(k + 1, len(new)) if new[x].get("role") == "assistant"), len(new))
+                tgt = new[q - 1] if new[q - 1].get("role") == "system" and q - 1 > k else None
+                mm = {}
+                for m in orph + ([tgt] if tgt else []):
+                    mm.update({kk: v for kk, v in m.items() if kk != "content"})
+                mm["content"] = [b for m in orph + ([tgt] if tgt else []) for b in blocks(m)]
+                new = new[:q - 1] + [mm] + new[q:] if tgt else new[:q] + [mm] + new[q:]
+        first = i if first is None else first
+        msgs = new
+    else:
+        sys.exit(__doc__)
+    msgs = tidy(msgs)
+    err = check(msgs)
+    if err:
+        sys.exit(f"ctx: не сохранил, API такое не примет: {err}. Возьми другой диапазон (ctx ls).")
+    save(p, msgs)
+    after = sum(tok(m) for m in msgs)
+    tail = sum(tok(m) for m in msgs[first or 0:])
+    # Правка сбрасывает кэш с места правки: хвост пишется заново (запись 1h ×2.0 вместо чтения ×0.05 у Opus 5.5),
+    # выигрыш — (before-after)×0.05 за каждый следующий ход. 15.12: было 19 (старые цены ×0.1).
+    pay = f", кэш перепишет ≈{tail:,}, окупится за ≈{max(1, round(PAYK * tail / max(before - after, 1)))} ход." if before > after else ""
+    print(f"ок: ≈{before:,} → ≈{after:,} токенов, уйдёт со следующим запросом{pay}")
+
+
+if __name__ == "__main__":
+    main()

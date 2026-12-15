@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""todo-state [--hook] — что из просьб этого чата в окне todo нажато, а что ждёт (12.12, Глеб: «не напоминай 100 раз»).
+Просьбы пишет gleb-report --need в журнал ~/.local/state/nvkv/todo/asked, ▶ пишет ran (todo-ran).
+--hook: хук UserPromptSubmit — только новое с прошлого раза для CLAUDE_CODE_SESSION_ID, молчит, если нечего сказать."""
+import glob, json, os, subprocess, sys, time
+D = os.environ.get("TODO_LEDGER") or os.path.expanduser("~/.local/state/nvkv/todo")
+hook = "--hook" in sys.argv
+sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+if hook and not sid:
+    try: sid = json.load(sys.stdin).get("session_id", "")
+    except Exception: pass
+
+def exists(p):
+    if os.path.exists(p): return True
+    if os.access(os.path.dirname(p), os.X_OK): return False
+    return subprocess.run(["sudo", "-n", "test", "-e", p], capture_output=True).returncode == 0  # второй профиль macOS: чужая папка закрыта
+
+hm = lambda t: time.strftime("%H:%M", time.localtime(t))
+rows, new = [], []
+seenf = f"{D}/seen/{sid}.json" if sid else ""
+seen = json.load(open(seenf)) if seenf and os.path.exists(seenf) else {}
+for f in sorted(glob.glob(f"{D}/asked/*.json")):
+    a = json.load(open(f)); i = a["id"]
+    if (hook or "--all" not in sys.argv) and sid and a.get("sid") != sid: continue
+    if time.time() - a["t"] > 3 * 86400: continue
+    rf = f"{D}/ran/{i}.json"
+    if os.path.exists(rf):
+        r = json.load(open(rf)); tail = " ".join(r["out"].split())[-160:]
+        st = f"▶ нажата {hm(r['at'])}, код {r['code']}" + (f", вывод: {tail}" if tail else "")
+    elif exists(a["need"]): st = f"ждёт с {hm(a['t'])}"
+    else: st = "закрыта Глебом" + (" без запуска" if a.get("cmd") else "")
+    line = f"«{a['text']}» — {st}"
+    rows.append(line)
+    if seen.get(i) != st: new.append(line); seen[i] = st
+if not hook:
+    print("\n".join(rows) or "просьб в todo нет"); sys.exit(0)
+if seenf:
+    os.umask(0o002); json.dump(seen, open(seenf, "w"), ensure_ascii=False)
+if new:
+    ctx = "Окно todo (что Глеб нажал): " + "; ".join(new) + ". Нажатое не проси снова; ждущее не напоминай — оно в окне."
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}, ensure_ascii=False))

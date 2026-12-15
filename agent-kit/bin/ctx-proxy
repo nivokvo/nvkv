@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""ctx-proxy PORTFILE: правка контекста моделью, как у Freehand (08.12).
+Claude Code (claude-free) шлёт запросы сюда (ANTHROPIC_BASE_URL), прокси отдаёт их в api.anthropic.com
+(напрямую или через CTX_UPSTREAM_PROXY=host:port, если без прокси из вашей сети не пройти).
+Главный разговор (есть tools и промпт free) пишется перед каждым запросом в ~/.local/state/free-ctx/<session>.json:
+JSON-массив, одно сообщение на строку. Модель правит файл (сама или через ctx); её версия уходит в следующем запросе,
+новые сообщения Claude Code дописываются в хвост. API отверг правку: откат и заметка [harness] модели.
+Остальные запросы (заголовки, сжатие, другие пути) идут как есть."""
+import contextlib, copy, gzip, hashlib, http.client, http.server, json, os, socketserver, ssl, sys, threading, time
+
+_up = os.environ.get("CTX_UPSTREAM_PROXY", "")
+UP_PROXY, UP_PORT = (_up.rsplit(":", 1)[0], int(_up.rsplit(":", 1)[1])) if _up else ("", 0)
+UP_HOST = "api.anthropic.com"
+MARK = "You are working in a terminal on Gleb's Mac"
+ROOT = os.environ.get("FREE_CTX_ROOT") or os.path.expanduser("~/.local/state/free-ctx")
+HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive", "proxy-connection", "te", "upgrade"}
+CA = next((p for p in ("/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem") if os.path.exists(p)), None)
+TLS = ssl.create_default_context(cafile=CA)
+LOCK = threading.Lock()
+SESS = {}  # sid -> {"hist": [(base_hashes, sent)], "sha": str, "note": str}
+
+
+def log(*a):
+    with open(os.path.join(ROOT, "proxy.log"), "a") as f:
+        f.write(time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a) + "\n")
+
+
+def strip(x):
+    if isinstance(x, dict):
+        return {k: strip(v) for k, v in x.items() if k != "cache_control"}
+    if isinstance(x, list):
+        return [strip(v) for v in x]
+    return x
+
+
+def norm(m):
+    """Claude Code пишет одно и то же то строкой, то списком текстовых блоков: для сравнения одна форма."""
+    c = m.get("content")
+    if isinstance(c, str):
+        m = dict(m, content=[{"type": "text", "text": c}])
+    return m
+
+
+def h(m):
+    return hashlib.sha1(json.dumps(norm(m), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def skey(m):
+    """Скелет сообщения: роль, вызовы и тексты без мыслей и без тела результатов. Claude Code после --resume
+    хранит большие выводы иначе, а скелет тот же."""
+    out = []
+    for b in norm(m)["content"]:
+        if not isinstance(b, dict) or b.get("type") in ("thinking", "redacted_thinking"):
+            continue
+        t = b.get("type")
+        out.append([t, b.get("id") or b.get("tool_use_id") or "", b.get("text", "")[:2000] if t == "text" else ""])
+    return hashlib.sha1(json.dumps([m.get("role"), out], ensure_ascii=False).encode()).hexdigest()
+
+
+def is_main(j):
+    sysp = j.get("system")
+    text = sysp if isinstance(sysp, str) else " ".join(b.get("text", "") for b in sysp or [] if isinstance(b, dict))
+    return bool(j.get("tools")) and MARK in text and isinstance(j.get("messages"), list)
+
+
+def dump(msgs):
+    return "[\n" + ",\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n]\n"
+
+
+def path(sid):
+    return os.path.join(ROOT, sid + ".json")
+
+
+def load_state(sid):
+    s = SESS.get(sid)
+    if s is None:
+        s = {"hist": [], "sha": "", "note": ""}
+        try:  # после перезапуска (--resume) правки живут: база рядом с файлом
+            st = json.load(open(path(sid) + ".base"))
+            s["hist"] = [(st["base"], st["sent"], st.get("skeys") or [])]  # своя копия: файл модель могла сломать
+            s["sha"] = st["sha"]
+        except (OSError, ValueError, KeyError):
+            pass
+        SESS[sid] = s
+    return s
+
+
+def plan(sid, msgs):
+    """Что послать вместо msgs (без cache_control) и как запомнить после успеха."""
+    s = load_state(sid)
+    M = [strip(m) for m in msgs]
+    hs = [h(m) for m in M]
+    ks = [skey(m) for m in M]
+    prevM, s["lastM"] = s.get("lastM"), M
+    if os.environ.get("CTX_DEBUG"):
+        dbg = path(sid) + ".lastM"
+        if prevM is None and os.path.exists(dbg):
+            prevM = json.load(open(dbg))
+        json.dump(M, open(dbg, "w"), ensure_ascii=False)
+    note = ""
+    edited = None
+    try:
+        raw = open(path(sid), "rb").read()
+        if hashlib.sha1(raw).hexdigest() != s["sha"] and s["hist"]:
+            e = json.loads(raw)
+            if not isinstance(e, list) or not all(isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") for m in e):
+                raise ValueError("нужен JSON-массив сообщений {role, content}")
+            edited = e
+    except OSError:
+        pass
+    except ValueError as ex:
+        note = f"[harness] your edit of the context file was ignored: {ex}"
+    def match(i):
+        base, _, sk = s["hist"][i]
+        return len(base) <= len(hs) and (hs[:len(base)] == base or (sk and ks[:len(sk)] == sk))
+
+    def use(i):
+        nonlocal note
+        base, sent, _ = s["hist"][i]
+        if hs[:len(base)] != base:
+            log(sid[:8], "история совпала по скелету (после --resume), правки сохранены")
+        s.pop("cand", None)
+        s.pop("cand_out", None)
+        ed = edited is not None and i == len(s["hist"]) - 1
+        if ed:
+            archive(sid, sent, edited)
+            tail = len(M) - len(base)
+            note = (f"[harness] loaded your edited context file ({len(sent)} -> {len(edited)} messages"
+                    + (f"; the {tail} messages of the current turn were appended after them" if tail else "") + ").")
+            sent = edited
+        return [strip(m) for m in sent] + M[len(base):], (hs, ks), note, ed
+
+    if s["hist"] and match(len(s["hist"]) - 1):
+        return use(len(s["hist"]) - 1)
+    cand = s.get("cand")
+    if cand and len(cand) <= len(hs) and hs[:len(cand)] == cand:
+        # новая история продолжилась второй раз: это главный разговор (после /clear, /compact или правки хвоста)
+        co = s.pop("cand_out", None)
+        if co is None:
+            s["hist"] = []
+            return M, (hs, ks), note, False
+        s["hist"] = [(cand, co, s.pop("cand_ks", []))]
+        with contextlib.suppress(OSError):  # правка файла уже вошла в co
+            s["sha"] = hashlib.sha1(open(path(sid), "rb").read()).hexdigest()
+        log(sid[:8], f"расхождение подтвердилось, правки до него сохранены ({len(co)} сообщений)")
+        return [strip(m) for m in co] + M[len(cand):], (hs, ks), note, False
+    if s["hist"]:
+        base, sent, _ = s["hist"][-1]
+        k = next((i for i, (a, b) in enumerate(zip(base, hs)) if a != b), min(len(base), len(hs)))
+        out = salvage(base, edited if edited is not None else sent, k)
+        if out is not None:  # Ж5 13.12: разошёлся только хвост, правки до него не выбрасываем
+            out = out + M[k:]
+            s["cand"], s["cand_out"], s["cand_ks"] = hs, out, ks  # файл и историю перепишет второй такой запрос
+            log(sid[:8], f"расхождение в хвосте (база {len(base)}, теперь {len(hs)}, с {k}): правки до него сохранены")
+            return out, (hs, ks), note, edited is not None
+    for i in range(len(s["hist"]) - 2, -1, -1):
+        if match(i):
+            return use(i)
+    if s["hist"]:
+        s["cand"] = hs  # разовый боковой запрос не трогает файл и историю
+        s.pop("cand_out", None)
+        log(sid[:8], f"reset: история Claude Code не продолжает прежнюю (база {len(base)}, теперь {len(hs)}, расхождение с {k})")
+        if os.environ.get("CTX_DEBUG") and prevM and k < len(prevM) and k < len(M):
+            log("OLD", json.dumps(prevM[k], ensure_ascii=False)[:1500])
+            log("NEW", json.dumps(M[k], ensure_ascii=False)[:1500])
+    return M, (hs, ks), note, False
+
+
+def salvage(base, src, k):
+    """Правленая версия src истории base, обрезанная до места расхождения k, или None.
+    Хвост src без правок совпадает с хвостом base; расхождение внутри него не задевает правки."""
+    if k < 1 or not isinstance(src, list):
+        return None
+    t = 0
+    while t < min(len(base), len(src)) and h(strip(src[-1 - t])) == base[-1 - t]:
+        t += 1
+    cut = len(base) - k
+    if cut > t or t == len(base) == len(src):  # расхождение внутри правленого куска или правок нет
+        return None
+    return [strip(m) for m in src[:len(src) - cut]]
+
+
+def archive(sid, old, new):
+    """Как calltrace у Freehand: что было до правки, хранится вне файла контекста (для человека, модель туда не смотрит)."""
+    d = os.path.join(os.path.expanduser("~/.local/state/ctx-archive"), sid[:8])
+    with contextlib.suppress(OSError):
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".json"), "w") as f:
+            json.dump({"before": old, "after_len": len(new)}, f, ensure_ascii=False)
+
+
+def commit(sid, keys, out):
+    hs, ks = keys
+    s = load_state(sid)
+    if s.get("cand") == hs and s["hist"]:
+        return
+    s.pop("cand", None)
+    s["hist"] = (s["hist"] + [(hs, out, ks)])[-4:]
+    raw = dump(out).encode()
+    tmp = path(sid) + ".tmp"
+    open(tmp, "wb").write(raw)
+    os.replace(tmp, path(sid))
+    s["sha"] = hashlib.sha1(raw).hexdigest()
+    with open(path(sid) + ".base", "w") as f:
+        json.dump({"base": hs, "skeys": ks, "sha": s["sha"], "sent": out}, f, ensure_ascii=False)
+
+
+def count_cc(x):
+    if isinstance(x, dict):
+        return ("cache_control" in x) + sum(count_cc(v) for k, v in x.items() if k != "cache_control")
+    if isinstance(x, list):
+        return sum(count_cc(v) for v in x)
+    return 0
+
+
+def mark(msg, cc):
+    """Метка на последний блок сообщения, кроме мыслей. True, если поставлена."""
+    c = msg.get("content")
+    if isinstance(c, str):
+        msg["content"] = [{"type": "text", "text": c, "cache_control": cc}]
+        return True
+    if isinstance(c, list):
+        for b in reversed(c):
+            if isinstance(b, dict) and b.get("type") not in ("thinking", "redacted_thinking"):
+                b["cache_control"] = cc
+                return True
+    return False
+
+
+def with_cache(out, orig, prev=None, used=0):
+    """Метка кэша на последнем блоке, как у Claude Code (берём его же объект: ttl).
+    Ж1 15.12: после правки контекста (или расхождения) вторая метка на последнем неизменном сообщении перед
+    первым изменённым: API ищет прошлые записи не дальше 20 блоков от метки, без неё читался только system+tools.
+    prev: что ушло прошлым запросом; used: метки в system и tools (всего API разрешает 4)."""
+    cc = None
+    for m in orig:
+        for b in (m.get("content") if isinstance(m.get("content"), list) else []):
+            if isinstance(b, dict) and b.get("cache_control"):
+                cc = b["cache_control"]
+    out = copy.deepcopy(out)
+    if not (cc and out):
+        return out
+    mark(out[-1], cc)
+    if prev and used + 2 <= 4:
+        k = next((i for i, (a, b) in enumerate(zip(prev, out)) if h(strip(a)) != h(strip(b))), min(len(prev), len(out)))
+        if k < len(prev):  # что-то в уже отправленном изменилось
+            for i in range(min(k, len(out) - 1) - 1, -1, -1):
+                if mark(out[i], cc):
+                    break
+    return out
+
+
+def add_note(msgs, note):
+    if not note or not msgs or msgs[-1].get("role") != "user":
+        return msgs
+    c = msgs[-1]["content"]
+    msgs[-1]["content"] = ([{"type": "text", "text": c}] if isinstance(c, str) else list(c)) + [{"type": "text", "text": note}]
+    return msgs
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def up(self, body, headers):
+        if UP_PROXY:
+            conn = http.client.HTTPSConnection(UP_PROXY, UP_PORT, timeout=900, context=TLS)
+            conn.set_tunnel(UP_HOST, 443)
+        else:
+            conn = http.client.HTTPSConnection(UP_HOST, 443, timeout=900, context=TLS)
+        conn.request(self.command, self.path, body=body, headers={**headers, "Host": UP_HOST, "Content-Length": str(len(body or b""))})
+        return conn, conn.getresponse()
+
+    def relay(self, conn, r):
+        if os.environ.get("CTX_DEBUG"):
+            log("resp", r.status, r.getheaders()[:6])
+        self.send_response(r.status, r.reason)
+        for k, v in r.getheaders():
+            if k.lower() not in HOP:
+                self.send_header(k, v)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        while True:
+            d = r.read1(65536)
+            if not d:
+                break
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(d), d))
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+        conn.close()
+
+    def handle_any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        sid = self.headers.get("x-claude-code-session-id") or ""
+        if os.environ.get("CTX_DEBUG"):
+            log("req", self.command, self.path, sorted(k.lower() for k in self.headers.keys()), self.headers.get("Content-Encoding"))
+        j = None
+        if self.command == "POST" and self.path.split("?")[0] == "/v1/messages" and sid:
+            try:
+                raw = gzip.decompress(body) if self.headers.get("Content-Encoding") == "gzip" else body
+                j = json.loads(raw)
+                if os.environ.get("CTX_DUMP_ALL") and j.get("tools") and not os.path.exists(os.environ["CTX_DUMP_ALL"]):
+                    json.dump(dict(j, messages=j["messages"][:1]), open(os.environ["CTX_DUMP_ALL"], "w"), ensure_ascii=False, indent=1)
+                if not is_main(j):
+                    j = None
+            except Exception:
+                j = None
+        if j is None:
+            try:
+                conn, r = self.up(body, headers)
+            except OSError as e:
+                return self.fail(e)
+            return self.relay(conn, r)
+        for k in [k for k in headers if k.lower() in ("content-encoding", "accept-encoding")]:
+            headers.pop(k)  # ответ без сжатия: текст ошибки API читаем
+        sid = "".join(c for c in sid if c.isalnum() or c == "-")[:64]
+        orig = j["messages"]
+        if os.environ.get("CTX_DUMP"):  # что ещё уходит кроме сообщений: system, tools, первое сообщение
+            json.dump(dict(j, messages=orig[:1]), open(os.environ["CTX_DUMP"], "w"), ensure_ascii=False, indent=1)
+        if os.environ.get("CTX_DEBUG"):
+            log("main", len(orig), "first:", json.dumps(orig[0], ensure_ascii=False)[:120], "last:", json.dumps(orig[-1], ensure_ascii=False)[-160:], "max_tokens", j.get("max_tokens"), "tools", len(j.get("tools") or []))
+        used = count_cc(j.get("system")) + count_cc(j.get("tools"))
+        with LOCK:
+            st = load_state(sid)
+            prev = st["hist"][-1][1] if st["hist"] else None
+            out, hs, note, edited = plan(sid, orig)
+        j2 = dict(j, messages=add_note(with_cache(out, orig, prev, used), note))
+        try:
+            conn, r = self.up(json.dumps(j2, ensure_ascii=False).encode(), headers)
+            if r.status == 400 and edited:
+                err = r.read().decode("utf-8", "replace")[:600]
+                conn.close()
+                log(sid[:8], "правка отвергнута:", err[:300])
+                with LOCK:
+                    SESS[sid]["sha"] = ""  # файл перепишем сохранённой версией ниже
+                    out = [strip(m) for m in SESS[sid]["hist"][-1][1]] + [strip(m) for m in orig][len(SESS[sid]["hist"][-1][0]):]
+                note = "[harness] the API rejected your edit of the context file, so it was reverted: " + err
+                edited = False
+                j2 = dict(j, messages=add_note(with_cache(out, orig, prev, used), note))
+                conn, r = self.up(json.dumps(j2, ensure_ascii=False).encode(), headers)
+        except OSError as e:
+            return self.fail(e)
+        if r.status == 200:
+            with LOCK:
+                commit(sid, hs, out)
+            if edited:
+                log(sid[:8], f"правка принята: {len(orig)} сообщений Claude Code -> {len(out)} отправлено")
+        self.relay(conn, r)
+
+    def fail(self, e):
+        log("fail", repr(e))
+        msg = json.dumps({"type": "error", "error": {"type": "api_error", "message": f"ctx-proxy: нет связи с {UP_HOST} ({e})."}}).encode()
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(msg)))
+        self.end_headers()
+        self.wfile.write(msg)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
+
+
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):  # обрыв соединения клиентом: в лог, не в терминал Claude
+        log("conn error", repr(sys.exc_info()[1])[:200])
+
+
+def main():
+    os.makedirs(ROOT, exist_ok=True)
+    srv = S(("127.0.0.1", 0), H)
+    with open(sys.argv[1], "w") as f:
+        f.write(str(srv.server_address[1]))
+    ppid = os.getppid()
+
+    def watch():  # родитель (claude) умер: выходим
+        while True:
+            time.sleep(5)
+            if os.getppid() != ppid:
+                os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

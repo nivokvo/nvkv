@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""hillclimb: loop node with metric and hard budget (Karpathy-style verifiable loop).
+Exit codes: 0 continue, 3 stop, 1 error.
+
+Teacher mode (hill-climbing skills): start ... --teacher [MODEL] (default haiku). After every try a cheap
+model reads the attempts, the metric output tail and the git diff and rewrites <loop>.d/strategy.md
+(Works / Doesn't work / Try next / Traps). The agent reads it before the next edit.
+"hillclimb strategy NAME" prints it; "hillclimb skill NAME [--name SKILL] [--force]" turns it into
+~/.claude/skills/<SKILL or hc-NAME>/SKILL.md. Teacher failure never breaks try.
+Tests swap the teacher with env HILLCLIMB_TEACHER_CMD (shell command: prompt on stdin, answer on stdout)."""
+import argparse, json, math, os, re, subprocess, sys
+
+LAST_OUT = ""
+
+STATE = os.environ.get("HILLCLIMB_STATE") or os.path.expanduser("~/.local/state/orch/hillclimb")
+GIT_ID = ["-c", "user.name=hillclimb", "-c", "user.email=hillclimb@localhost"]
+
+
+def die(msg):
+    print("hillclimb: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def path(name):
+    if not re.fullmatch(r"[\w.-]+", name) or name.startswith("."):
+        die("bad name: " + name)
+    return os.path.join(STATE, name + ".json")
+
+
+def load(name):
+    try:
+        with open(path(name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        die("no such loop: " + name)
+
+
+def save(s):
+    os.makedirs(STATE, exist_ok=True)
+    p = path(s["name"])
+    with open(p + ".tmp", "w") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
+    os.replace(p + ".tmp", p)
+
+
+def git(cwd, *a):
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+
+
+def is_git(cwd):
+    return git(cwd, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+
+
+def run_metric(s):
+    """number or None (crash, timeout, no number on the last line)"""
+    try:
+        global LAST_OUT
+        r = subprocess.run(s["metric"], shell=True, cwd=s["cwd"], capture_output=True, text=True, timeout=1800)
+        LAST_OUT = r.stdout + r.stderr
+        lines = r.stdout.strip().splitlines()
+        if r.returncode != 0 or not lines:
+            return None
+        v = float(lines[-1].strip())
+        return v if math.isfinite(v) else None
+    except (ValueError, subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def better(s, v):
+    return v > s["best"] if s["goal"] == "max" else v < s["best"]
+
+
+def fmt(v):
+    return "ошибка" if v is None else f"{v:g}"
+
+
+def cmd_start(a):
+    if os.path.exists(path(a.name)):
+        die("loop exists, delete " + path(a.name))
+    cwd = os.path.abspath(a.cwd)
+    if not os.path.isdir(cwd):
+        die("no such dir: " + cwd)
+    s = dict(name=a.name, metric=a.metric, goal=a.goal, patience=a.patience, budget=a.budget_tokens,
+             max_iters=a.max_iters, cwd=cwd, git=is_git(cwd), tokens=0, iters=0, no_improve=0,
+             fails=0, teacher=a.teacher, stopped=None, history=[], best=None, best_hash=None)
+    base = run_metric(s)
+    if base is None:
+        die("baseline metric failed: no number on the last line or non-zero exit")
+    s["best"] = base
+    if s["git"]:
+        s["best_hash"] = git(cwd, "rev-parse", "HEAD").stdout.strip() or None
+    save(s)
+    print(f"база {f"{base:g}"} ({a.goal}), patience {a.patience}, бюджет {a.budget_tokens}, max-iters {a.max_iters}")
+
+
+def ask_teacher(model, prompt):
+    """strategy text from the teacher model; raises on any failure"""
+    cmd = os.environ.get("HILLCLIMB_TEACHER_CMD")
+    if cmd:
+        r = subprocess.run(cmd, shell=True, input=prompt, capture_output=True, text=True, timeout=180)
+    else:
+        r = subprocess.run([os.path.expanduser("~/bin/claude"), "-p", "--model", model, "--tools", ""], input=prompt,
+                           capture_output=True, text=True, timeout=180)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise RuntimeError(f"exit {r.returncode}: {r.stderr.strip()[:200]}")
+    return r.stdout.strip() + "\n"
+
+
+def loop_dir(s):
+    return os.path.join(STATE, s["name"] + ".d")
+
+
+def history_text(s):
+    return "\n".join(f"{h['i']}: метрика {fmt(h['metric'])} {'принята' if h['ok'] else 'откат'}; hypothesis={h.get('hypothesis')!r}; "
+                     f"expect={h.get('expect')}; came={h.get('came')}; note={h['note']!r}" for h in s["history"])
+
+
+def teach(s, diff):
+    sp = os.path.join(loop_dir(s), "strategy.md")
+    try:
+        old = open(sp).read() if os.path.exists(sp) else "(пусто)"
+        prompt = (f"Ты учитель в цикле улучшения. Цель: {s['goal']} метрики '{s['metric']}' (cwd {s['cwd']}).\n\n"
+                  f"История попыток:\n{history_text(s)}\n\nХвост вывода метрики последней попытки:\n{LAST_OUT[-4000:]}\n\n"
+                  f"Правки последней попытки (git diff):\n{diff or '(нет git или нет правок)'}\n\nТекущий strategy.md:\n{old}\n\n"
+                  "Перепиши strategy.md целиком по этим данным. Не больше 40 строк, markdown, разделы: "
+                  "## Работает, ## Не работает, ## Дальше пробовать, ## Ловушки. Только текст файла, без пояснений и без обрамления тройными кавычками.")
+        text = ask_teacher(s["teacher"], prompt)
+        os.makedirs(loop_dir(s), exist_ok=True)
+        with open(sp, "w") as f:
+            f.write("\n".join(text.splitlines()[:40]) + "\n")
+        print(f"учитель: strategy.md обновлён ({sp})")
+        print("\n".join(text.splitlines()[:15]))
+    except Exception as e:
+        print(f"учитель: не вышло ({type(e).__name__}: {str(e)[:150]}), try не затронут")
+
+
+def cmd_try(a):
+    s = load(a.name)
+    if s["stopped"]:
+        print(f"итерация {s['iters']}: — СТОП: {s['stopped']}")
+        sys.exit(3)
+    v = run_metric(s)
+    diff = ""
+    if s["git"] and s.get("teacher"):  # до коммита/отката, иначе правки исчезнут
+        diff = (git(s["cwd"], "diff", "HEAD", "--stat").stdout + git(s["cwd"], "diff", "HEAD").stdout)[:6000]
+    s["iters"] += 1
+    s["tokens"] += a.tokens
+    ok = v is not None and better(s, v)
+    s["fails"] = s["fails"] + 1 if v is None else 0
+    if ok:
+        s["best"], s["no_improve"] = v, 0
+        if s["git"] and git(s["cwd"], "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            git(s["cwd"], *GIT_ID, "commit", "-qam", f"hillclimb {a.name}: метрика {v:g}")
+        if s["git"]:
+            s["best_hash"] = git(s["cwd"], "rev-parse", "HEAD").stdout.strip()
+    else:
+        s["no_improve"] += 1
+        if s["git"]:
+            git(s["cwd"], "checkout", "--", ".")
+    # гипотеза до попытки (AAE): ждали одно — получили другое, значит модель задачи неверна
+    came = None
+    if a.expect is not None and v is not None:
+        came = v >= a.expect if s["goal"] == "max" else v <= a.expect
+    s["history"].append(dict(i=s["iters"], metric=v, ok=ok, tokens=a.tokens, note=a.note, hash=s["best_hash"],
+                             hypothesis=a.hypothesis, expect=a.expect, came=came))
+    misses = 0
+    for h in reversed(s["history"]):
+        if h.get("came") is not False:
+            break
+        misses += 1
+    if s["no_improve"] >= s["patience"]:
+        s["stopped"] = f"patience {s['no_improve']}/{s['patience']}"
+    elif s["tokens"] >= s["budget"]:
+        s["stopped"] = f"бюджет токенов {s['tokens']}/{s['budget']}"
+    elif s["iters"] >= s["max_iters"]:
+        s["stopped"] = f"max-iters {s['iters']}/{s['max_iters']}"
+    elif s["fails"] >= 2:
+        s["stopped"] = "метрика упала с ошибкой 2 раза подряд"
+    save(s)
+    tail = f"— СТОП: {s['stopped']}" if s["stopped"] else "— ПРОДОЛЖАЙ"
+    if came is not None:
+        tail = f"гипотеза {'сбылась' if came else f'НЕ сбылась (ждали {a.expect:g})'} {tail}"
+    if misses >= 2 and not s["stopped"]:
+        tail += ": две гипотезы подряд мимо, перед следующей правкой перемерь и найди, где ошибается твоя модель задачи"
+    print(f"итерация {s['iters']}: метрика {fmt(v)} (лучшая {s['best']:g}), без улучшения "
+          f"{s['no_improve']}/{s['patience']}, токенов {s['tokens']}/{s['budget']} {tail}")
+    if s.get("teacher"):
+        teach(s, diff)
+    sys.exit(3 if s["stopped"] else 0)
+
+
+def cmd_strategy(a):
+    sp = os.path.join(loop_dir(load(a.name)), "strategy.md")
+    if not os.path.exists(sp):
+        die("no strategy.md yet (start with --teacher and run try)")
+    print(open(sp).read(), end="")
+
+
+def cmd_skill(a):
+    s = load(a.name)
+    sp = os.path.join(loop_dir(s), "strategy.md")
+    if not os.path.exists(sp):
+        die("no strategy.md yet (start with --teacher and run try)")
+    sk = a.name_skill or "hc-" + a.name
+    if not re.fullmatch(r"[\w-]+", sk):
+        die("bad skill name: " + sk)
+    out = os.path.join(os.path.expanduser("~/.claude/skills"), sk, "SKILL.md")
+    if os.path.exists(out) and not a.force:
+        die(f"{out} exists, use --force")
+    prompt = (f"Собери скилл для будущих агентов из итогов цикла улучшения. Цель: {s['goal']} метрики '{s['metric']}'.\n\n"
+              f"История:\n{history_text(s)}\n\nstrategy.md:\n{open(sp).read()}\n\n"
+              f"Выведи только файл SKILL.md. Начни с фронтматтера:\n---\nname: {sk}\n"
+              "description: одна строка, когда применять скилл\n---\n"
+              "Тело: как делать задачу, что не работает, как проверять результат. Без обрамления тройными кавычками.")
+    try:
+        text = ask_teacher(s.get("teacher") or "haiku", prompt)
+    except Exception as e:
+        die(f"teacher failed: {e}")
+    if not text.startswith("---"):
+        die("teacher answer has no frontmatter, nothing written")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as f:
+        f.write(text)
+    print("скилл записан: " + out)
+
+
+def cmd_status(a):
+    s = load(a.name)
+    if a.json:
+        print(json.dumps(s, ensure_ascii=False, indent=1))
+        return
+    print(f"{s['name']}: {s['goal']}, лучшая {s['best']:g}, итераций {s['iters']}, токенов {s['tokens']}/{s['budget']}, "
+          f"{'СТОП: ' + s['stopped'] if s['stopped'] else 'идёт'}")
+    for h in s["history"]:
+        hyp = f" | гипотеза: {h['hypothesis']} (ждали {h['expect']:g}, {'сбылась' if h['came'] else 'нет'})" if h.get("hypothesis") and h.get("came") is not None else (f" | гипотеза: {h['hypothesis']}" if h.get("hypothesis") else "")
+        print(f"  {h['i']}: {fmt(h['metric'])} {'+' if h['ok'] else '-'} {h['note']}{hyp}")
+
+
+p = argparse.ArgumentParser(prog="hillclimb")
+sub = p.add_subparsers(dest="cmd", required=True)
+x = sub.add_parser("start")
+x.add_argument("name")
+x.add_argument("--metric", required=True)
+x.add_argument("--goal", choices=["max", "min"], required=True)
+x.add_argument("--patience", type=int, default=3)
+x.add_argument("--budget-tokens", type=int, default=2000000)
+x.add_argument("--max-iters", type=int, default=20)
+x.add_argument("--cwd", default=".")
+x.add_argument("--teacher", nargs="?", const="haiku", default=None, metavar="MODEL",
+               help="после каждого try модель (по умолчанию haiku) переписывает strategy.md")
+x.set_defaults(f=cmd_start)
+x = sub.add_parser("try")
+x.add_argument("name")
+x.add_argument("--tokens", type=int, default=0)
+x.add_argument("--note", default="")
+x.add_argument("--hypothesis", default="", help="что поменял и почему это должно сработать, до запуска")
+x.add_argument("--expect", type=float, default=None, help="какое значение метрики ждёшь")
+x.set_defaults(f=cmd_try)
+x = sub.add_parser("status")
+x.add_argument("name")
+x.add_argument("--json", action="store_true")
+x.set_defaults(f=cmd_status)
+x = sub.add_parser("strategy", help="печатает strategy.md учителя")
+x.add_argument("name")
+x.set_defaults(f=cmd_strategy)
+x = sub.add_parser("skill", help="собирает ~/.claude/skills/<имя>/SKILL.md из strategy.md")
+x.add_argument("name")
+x.add_argument("--name", dest="name_skill", default=None, help="имя скилла (по умолчанию hc-ИМЯ)")
+x.add_argument("--force", action="store_true", help="перезаписать существующий скилл")
+x.set_defaults(f=cmd_skill)
+a = p.parse_args()
+a.f(a)

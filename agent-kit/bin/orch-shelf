@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""orch-shelf close|new [SID]: закрыть экран оркестрации или отложить её под новую.
+close: nvkv показывает чат чатом, граф остаётся (кнопка «Оркестрация» сверху вернёт его).
+new:   всё прошлого прогона (graph.json, spec.md, out/, checks/, …) уезжает в archive/<время>/.
+SID по умолчанию — этот чат (CLAUDE_CODE_SESSION_ID). Корень: ORCH_STATE или ~/.local/state/orch.
+"""
+import os
+import sys
+import time
+from pathlib import Path
+
+KEEP = {"archive", "graph.lock"}
+
+
+def folder(sid):
+    if not sid or "/" in sid or sid in (".", ".."):
+        sys.exit("orch-shelf: нет id чата (передай SID или запускай из чата оркестратора)")
+    return Path(os.environ.get("ORCH_STATE") or Path.home() / ".local/state/orch") / sid
+
+
+def close(d):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "closed").write_text("")
+    print("закрыто: nvkv покажет чат, граф вернёт кнопка «Оркестрация» сверху")
+
+
+def new(d):
+    items = [p for p in d.iterdir() if p.name not in KEEP] if d.is_dir() else []
+    if not items:
+        print("откладывать нечего")
+        return
+    dest = d / "archive" / time.strftime("%Y-%m-%d-%H%M%S")
+    dest.mkdir(parents=True)
+    for p in items:
+        p.rename(dest / p.name)
+    print(f"прошлая оркестрация в {dest}; пиши новый graph.json")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd not in ("close", "new"):
+        sys.exit(__doc__)
+    d = folder(sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    (close if cmd == "close" else new)(d)
+
+
+if __name__ == "__main__":
+    main()

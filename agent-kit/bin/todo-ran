@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""todo-ran ID — кнопка ▶ в окне todo (12.12, Глеб: «чтобы ты видел, что я нажал»).
+Берёт команду из журнала просьб, выполняет, пишет код и хвост вывода в ran/ID.json. Код выхода — тот же."""
+import json, os, subprocess, sys, time
+D = os.environ.get("TODO_LEDGER") or os.path.expanduser("~/.local/state/nvkv/todo")
+os.umask(0o002)
+i = sys.argv[1] if len(sys.argv) > 1 else sys.exit("todo-ran ID")
+ask = json.load(open(f"{D}/asked/{i}.json"))
+# 13.12: повторное нажатие откатило патчи (patch без tty ответил «Assume -R? y»). Уже прошло с кодом 0 — не повторяем.
+done = f"{D}/ran/{i}.json"
+if os.path.exists(done) and "--again" not in sys.argv:
+    try: prev = json.load(open(done))
+    except ValueError: prev = {}
+    if prev.get("code") == 0:
+        print("уже выполнено " + time.strftime("%d.%m %H:%M", time.localtime(prev.get("at", 0))) + ", повтор не нужен"); sys.exit(0)
+t0 = time.time()
+r = subprocess.run(ask["cmd"], shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+out = (r.stdout + r.stderr)
+tmp = f"{D}/ran/.{i}"
+json.dump({"id": i, "code": r.returncode, "at": t0, "secs": round(time.time() - t0, 1), "out": out[-2000:]}, open(tmp, "w"), ensure_ascii=False)
+os.rename(tmp, f"{D}/ran/{i}.json")
+sys.stdout.write(out); sys.exit(r.returncode)
