@@ -11,6 +11,8 @@ nvkv started as a fork of the tty7 terminal and grew into the place where I work
 
 The terminal is still in there, with tabs, splits and SSH. Around it there is a native chat view, an orchestrator screen that draws the task graph, a usage dashboard, a menu-bar to-do window, and a kit of scripts, prompts and skills that make the agents behave.
 
+**[December 2026 field notes](docs/DECEMBER.md)** · How I worked by voice, kept a second desktop for GUI tests and caught late results after cancellation. Includes a [runnable dictation example](examples/dictation_latch.py).
+
 ## Contents
 
 - [Screenshots](#screenshots)
